@@ -64,6 +64,7 @@ form:
 | Permission | Justification |
 |------------|---------------|
 | `tabs` | Enumerate and target browser tabs for the automation commands the MCP server issues. |
+| `tabGroups` | Let the user's agent organise tabs into named groups: its own and, when asked, the user's. |
 | `activeTab` | Act on the tab the user is currently viewing. |
 | `scripting` | Inject the content script that performs DOM reads, clicks, and typing. |
 | `debugger` | Drive trusted input via the Chrome DevTools Protocol (`cdp_click`, `cdp_type`, `set_input_files`) — synthetic DOM events cannot produce `isTrusted` input. |

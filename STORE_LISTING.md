@@ -84,6 +84,7 @@ first-person questions at the bottom of the Privacy tab.
 | Permission | Justification to paste |
 |---|---|
 | `tabs` | Enumerate and target browser tabs so the connected MCP client can address a specific tab — its title, URL and index are needed to pick the right target and to move it between windows. |
+| `tabGroups` | Lets the user's AI agent organise browser work in tab groups, both its own and the user's. The agent can gather the tabs it opens for a task into a named, coloured group, so the user can see at a glance which tabs belong to the agent. When the user asks, it can also sort the user's own open tabs into groups, rename, recolour or collapse a group, and ungroup tabs. Group titles and colours are read so the agent can recognise and reuse existing groups. They are sent only to the MCP server running on the user's own machine. |
 | `activeTab` | Act on the tab the user is currently viewing when a tool targets "the current tab" rather than a named one. |
 | `scripting` | Inject the content script that performs DOM reads, scrolling, and synthetic clicks and typing in the page the user is working on. |
 | `debugger` | Dispatch trusted input and read DevTools protocol data. Synthetic DOM events cannot produce `event.isTrusted`, so popovers, portals, file pickers and any control that checks trust do not respond to them; the DevTools protocol is the only way to drive those. It is also how screenshots, console messages and network activity are captured. |
