@@ -46,6 +46,7 @@ dashboard field.
 | Icon | 128×128 PNG | ✅ `extension/icons/app-icon-light-128.png` |
 | Screenshots | 1–5, 1280×800 PNG | ✅ `store/screenshot-{1..5}-*.png` |
 | Small promo tile | 440×280 PNG | ✅ `store/promo-tile-440x280.png` |
+| Marquee promo tile (optional) | 1400×560 PNG | ✅ `store/marquee-tile-1400x560.png` |
 | Short description | ≤132 chars | ✅ `STORE_LISTING.md` |
 | Detailed description | plain text | ✅ `STORE_LISTING.md` |
 | Category | "Developer Tools" | — |
