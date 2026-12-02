@@ -165,9 +165,10 @@ matter if you redo them, because both fail silently:
 ## Small promo tile
 
 [`store/promo-tile-440x280.png`](store/promo-tile-440x280.png) — 440×280,
-the logomark and wordmark on the brand background with the line
-*"Watch the AI work in your browser."* Drawn as a layout, not a scaled
-screenshot, which is what CWS wants here.
+the website's light theme: its headline, *"Real browsers. Real cursors. Real
+agents."*, and its hero art. The source is
+[`store/promo-tile.html`](store/promo-tile.html); render it at 440×280, 1x.
+Drawn as a layout, not a scaled screenshot, which is what CWS wants here.
 
 ---
 
