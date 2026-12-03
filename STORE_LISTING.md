@@ -170,6 +170,15 @@ agents."*, and its hero art. The source is
 [`store/promo-tile.html`](store/promo-tile.html); render it at 440×280, 1x.
 Drawn as a layout, not a scaled screenshot, which is what CWS wants here.
 
+## Marquee promo tile
+
+[`store/marquee-tile-1400x560.png`](store/marquee-tile-1400x560.png) — 1400×560,
+optional; the store needs it to feature the item in its marquee carousel. Same
+headline and art as the small tile. The source is
+[`store/marquee-tile.html`](store/marquee-tile.html); render it at 1400×560, 1x.
+
+Save both tiles as 24-bit PNG without an alpha channel, as CWS asks.
+
 ---
 
 ## Before you upload — checklist
