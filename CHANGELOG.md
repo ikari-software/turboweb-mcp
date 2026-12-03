@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The latest release's
 notes are also surfaced to agents via `check_for_updates` / `self_update`
 (`whatsNew`) so they can invalidate stale assumptions after updating.
 
+## [1.19.1](https://github.com/ikari-software/turboweb-mcp/compare/v1.19.0...v1.19.1) (2026-12-03)
+
+
+### Bug Fixes
+
+* **icons:** light icon by default, unswap Firefox theme icons ([6d494af](https://github.com/ikari-software/turboweb-mcp/commit/6d494af59b74e7630f20d946ec83759c1daf1bd7))
+* **icons:** use the website's light icon by default and unswap Firefox's theme icons ([6b45ce2](https://github.com/ikari-software/turboweb-mcp/commit/6b45ce2faf449da5293bd5c6b310fdbc33ac881d))
+
 ## [1.19.0](https://github.com/ikari-software/turboweb-mcp/compare/v1.18.3...v1.19.0) (2026-11-17)
 
 
