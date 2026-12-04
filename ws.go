@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -43,9 +44,13 @@ type BrowserConnection struct {
 	// fingerprint refresh in sendListTabs must not override it: in a
 	// Zen page window.zen is absent, so the page reports stock Firefox.
 	namedByHello bool
-	seq          int          // connection number, the tab-ref key for extensions without an instance ID
-	tabIDs       map[int]bool // tabID -> isActive (true when that tab is the focused one)
-	mu           sync.Mutex   // protects conn writes
+	// caps is what the extension build says it can do (capEval, see
+	// codeexec.go). capsKnown is false for extensions older than caps.
+	caps      []string
+	capsKnown bool
+	seq       int          // connection number, the tab-ref key for extensions without an instance ID
+	tabIDs    map[int]bool // tabID -> isActive (true when that tab is the focused one)
+	mu        sync.Mutex   // protects conn writes
 }
 
 type pendingRequest struct {
@@ -131,6 +136,9 @@ type relayClientInfo struct {
 	// hueStep° (45°) and wraps modulo 360. Stable as long as the agent
 	// doesn't reconnect — see computeClientHues for the assignment rule.
 	hue int
+	// writeMu serialises writes to conn: replies from the read loop and
+	// pushes from elsewhere (notifyBrowsersChanged) share it.
+	writeMu *sync.Mutex
 }
 
 // brandHue is the canonical orange hue of the project's mark (#d29922
@@ -199,9 +207,12 @@ func handleRelayConnection(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Use a mutex for this specific conn's writes since multiple goroutines respond.
+	writeMu := &sync.Mutex{}
 	info := &relayClientInfo{
 		conn: conn, connectedAt: time.Now(),
 		id: randomHex(8), remote: r.RemoteAddr, origin: r.Header.Get("Origin"),
+		writeMu: writeMu,
 	}
 	relayClientsMu.Lock()
 	relayClients[conn] = info
@@ -219,9 +230,6 @@ func handleRelayConnection(w http.ResponseWriter, r *http.Request) {
 		logger.Printf("MCP relay client disconnected (%d client(s) remaining)", remaining)
 		broadcastClientsToBrowsers()
 	}()
-
-	// Use a mutex for this specific conn's writes since multiple goroutines respond.
-	var writeMu sync.Mutex
 
 	for {
 		_, message, err := conn.ReadMessage()
@@ -497,10 +505,19 @@ func connectRelay() {
 			}
 			var msg struct {
 				ID     string          `json:"id"`
+				Type   string          `json:"type,omitempty"`
 				Result json.RawMessage `json:"result,omitempty"`
 				Error  string          `json:"error,omitempty"`
 			}
-			if json.Unmarshal(message, &msg) != nil || msg.ID == "" {
+			if json.Unmarshal(message, &msg) != nil {
+				continue
+			}
+			if msg.ID == "" {
+				// The daemon's push when browsers connect, introduce
+				// themselves or leave: the code tools may need hiding.
+				if msg.Type == "browsers_changed" {
+					go browsersChanged()
+				}
 				continue
 			}
 
@@ -588,6 +605,7 @@ func handleWSConnection(w http.ResponseWriter, r *http.Request) {
 		browsersMu.Unlock()
 		conn.Close()
 		logger.Printf("Extension disconnected (%d browser(s) remaining)", remaining)
+		notifyBrowsersChanged()
 	}()
 
 	// Per-connection write mutex — pong replies race with command writes.
@@ -604,11 +622,12 @@ func handleWSConnection(w http.ResponseWriter, r *http.Request) {
 		// an active tab — which could fail with "No active tab found" when
 		// the daemon restarts in the background.
 		var hello struct {
-			Type        string `json:"type"`
-			UA          string `json:"ua"`
-			Instance    string `json:"instance"`
-			Version     string `json:"version"`
-			InstallType string `json:"installType"`
+			Type        string    `json:"type"`
+			UA          string    `json:"ua"`
+			Instance    string    `json:"instance"`
+			Version     string    `json:"version"`
+			InstallType string    `json:"installType"`
+			Caps        *[]string `json:"caps"`
 		}
 		if json.Unmarshal(message, &hello) == nil && hello.Type == "hello" && hello.UA != "" {
 			bc.mu.Lock()
@@ -616,6 +635,9 @@ func handleWSConnection(w http.ResponseWriter, r *http.Request) {
 			bc.extVersion = hello.Version
 			bc.installType = hello.InstallType
 			bc.namedByHello = true
+			if hello.Caps != nil {
+				bc.caps, bc.capsKnown = *hello.Caps, true
+			}
 			switch {
 			case contains(hello.UA, "Zen"):
 				bc.name = "Zen"
@@ -631,6 +653,7 @@ func handleWSConnection(w http.ResponseWriter, r *http.Request) {
 				bc.name = "Chrome"
 			}
 			bc.mu.Unlock()
+			notifyBrowsersChanged()
 			continue
 		}
 
@@ -744,6 +767,9 @@ type extensionInfo struct {
 	Version     string `json:"version,omitempty"`
 	InstallType string `json:"installType,omitempty"`
 	Outdated    bool   `json:"outdated,omitempty"`
+	// CanRunCode: the extension can run execute_js / adapt_script. False
+	// for the addons.mozilla.org build (see codeexec.go).
+	CanRunCode bool `json:"canRunCode"`
 }
 
 // extensionsOf lists the extensions of the given connections.
@@ -755,7 +781,8 @@ func extensionsOf(open []*BrowserConnection) []extensionInfo {
 	}
 	for i, b := range open {
 		b.mu.Lock()
-		exts[i] = extensionInfo{Browser: b.name, Version: b.extVersion, InstallType: b.installType}
+		exts[i] = extensionInfo{Browser: b.name, Version: b.extVersion, InstallType: b.installType,
+			CanRunCode: !b.capsKnown || slices.Contains(b.caps, capEval)}
 		b.mu.Unlock()
 		exts[i].Outdated = latest != "" && exts[i].Version != "" && compareVersions(latest, exts[i].Version) > 0
 	}
@@ -828,6 +855,12 @@ func connectionStatusJSON(caller map[string]any) json.RawMessage {
 
 // sendTo sends a command to a specific browser and waits for the response.
 func sendTo(bc *BrowserConnection, action string, params map[string]any, timeoutMs int) (json.RawMessage, error) {
+	if codeActions[action] && !bc.canRunCode() {
+		bc.mu.Lock()
+		name := bc.name
+		bc.mu.Unlock()
+		return nil, errNoCodeExec(name, action)
+	}
 	id := strconv.FormatInt(nextID.Add(1), 10)
 	resultCh := make(chan json.RawMessage, 1)
 	errCh := make(chan error, 1)
@@ -1207,4 +1240,28 @@ func sendToTab(open []*BrowserConnection, tabID int, action string, params map[s
 		return result, nil
 	}
 	return nil, fmt.Errorf("Tab %d not found in any connected browser", tabID)
+}
+
+// notifyBrowsersChanged tells MCP sessions that the set of browsers, or what
+// they can do, changed. Relay clients get a push; an in-process MCP server
+// re-checks directly. Sessions use it to hide or show the code tools.
+func notifyBrowsersChanged() {
+	msg, _ := json.Marshal(map[string]any{"type": "browsers_changed"})
+	relayClientsMu.Lock()
+	targets := make([]*relayClientInfo, 0, len(relayClients))
+	for _, c := range relayClients {
+		targets = append(targets, c)
+	}
+	relayClientsMu.Unlock()
+	for _, c := range targets {
+		if c.writeMu == nil {
+			continue
+		}
+		c.writeMu.Lock()
+		_ = c.conn.WriteMessage(websocket.TextMessage, msg)
+		c.writeMu.Unlock()
+	}
+	if mcpServer != nil {
+		go browsersChanged()
+	}
 }

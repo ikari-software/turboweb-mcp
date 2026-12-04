@@ -30,6 +30,32 @@ const WATCHED = [...SHARED, 'manifest.json'];
 const GECKO_ID = 'turboweb-mcp@ikari.pl';
 const GECKO_ID_AMO = 'turboweb-mcp-amo@ikari.pl';
 
+// Removes every `// @code-exec-begin` … `// @code-exec-end` block (marker
+// lines included). Those blocks hold the code that runs strings sent by the
+// server (execute_js, adapt_script, inject_script, the CSP eval probe): AMO's
+// policy forbids running code that is not in the package, so the AMO build
+// leaves them out instead of merely switching them off. Throws on unpaired or
+// nested markers, so a typo cannot silently ship the code.
+function stripCodeExec(src, file = 'source') {
+  const out = [];
+  let open = 0;
+  src.split('\n').forEach((line, i) => {
+    if (line.includes('@code-exec-begin')) {
+      if (open) throw new Error(`${file}:${i + 1}: nested @code-exec-begin`);
+      open = i + 1;
+      return;
+    }
+    if (line.includes('@code-exec-end')) {
+      if (!open) throw new Error(`${file}:${i + 1}: @code-exec-end without a begin`);
+      open = 0;
+      return;
+    }
+    if (!open) out.push(line);
+  });
+  if (open) throw new Error(`${file}:${open}: @code-exec-begin is never closed`);
+  return out.join('\n');
+}
+
 function copyDir(src, dst) {
   if (!fs.existsSync(src)) return;
   fs.mkdirSync(dst, { recursive: true });
@@ -51,7 +77,14 @@ function build() {
     // Copy shared files
     for (const f of SHARED) {
       const src = path.join(SRC, f);
-      if (fs.existsSync(src)) {
+      if (!fs.existsSync(src)) continue;
+      if (target === 'firefox-amo' && f.endsWith('.js')) {
+        const stripped = stripCodeExec(fs.readFileSync(src, 'utf8'), f);
+        if (/\beval\s*\(|new Function\s*\(/.test(stripped)) {
+          throw new Error(`${f}: code evaluation left outside @code-exec blocks in the AMO build`);
+        }
+        fs.writeFileSync(path.join(out, f), stripped);
+      } else {
         fs.copyFileSync(src, path.join(out, f));
       }
     }
@@ -172,8 +205,12 @@ function watch() {
   });
 }
 
-if (process.argv.includes('--watch')) {
-  watch();
-} else {
-  buildLogged();
+module.exports = { stripCodeExec };
+
+if (require.main === module) {
+  if (process.argv.includes('--watch')) {
+    watch();
+  } else {
+    buildLogged();
+  }
 }
