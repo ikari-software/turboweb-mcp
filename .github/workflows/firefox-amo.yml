@@ -1,0 +1,65 @@
+name: firefox-amo
+
+# Submits each release to the public addons.mozilla.org (AMO) listing.
+#
+# The listing is a separate add-on from the self-distributed Firefox build:
+# its own ID (turboweb-mcp-amo@ikari.pl) and no update_url, because AMO rejects
+# listed add-ons that name their own update server and will not take one
+# version number in both the listed and unlisted channels of one add-on.
+# Existing users of the self-distributed build keep updating from GitHub.
+#
+# Called by release-please.yml once the GitHub release is public. Also
+# dispatchable on its own, e.g. to resubmit after a rejection without cutting
+# a new version. AMO signs a listed version only after review and then serves
+# it to users itself, so this job only submits; it does not wait or upload.
+#
+# Uses the same WEB_EXT_API_KEY / WEB_EXT_API_SECRET secrets as the unlisted
+# signing in `make release`, and skips cleanly without them.
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: "Version being released (e.g. 1.20.0)"
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to submit; must match the checked-out VERSION"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  submit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: extension/package-lock.json
+
+      - name: Install extension deps (web-ext)
+        working-directory: extension
+        run: npm ci
+
+      - name: VERSION matches the requested version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          file_version="$(tr -d '[:space:]' < VERSION)"
+          if [ "$file_version" != "$VERSION" ]; then
+            echo "::error::VERSION is '$file_version' but this run was for '$VERSION'"
+            exit 1
+          fi
+
+      - name: Submit to AMO for review
+        env:
+          WEB_EXT_API_KEY: ${{ secrets.WEB_EXT_API_KEY }}
+          WEB_EXT_API_SECRET: ${{ secrets.WEB_EXT_API_SECRET }}
+        run: make firefox-amo

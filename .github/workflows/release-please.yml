@@ -18,6 +18,9 @@ name: release-please
 #   5. chrome-web-store: uploads the store zip and submits it for review, so
 #      Chrome users on the published extension get the update. Skips when the
 #      CWS_* secrets are unset (see chrome-web-store.yml).
+#   6. firefox-amo: submits the listed Firefox build to addons.mozilla.org
+#      for review (a separate add-on from the self-distributed XPI; see
+#      firefox-amo.yml). Skips without the WEB_EXT_* secrets.
 #
 # Tokens: PRs opened with the default GITHUB_TOKEN don't trigger CI, so the
 # required checks never run on the release PR. Add a RELEASE_PLEASE_TOKEN
@@ -147,6 +150,16 @@ jobs:
   chrome-web-store:
     needs: [release-please, publish]
     uses: ./.github/workflows/chrome-web-store.yml
+    with:
+      version: ${{ needs.release-please.outputs.version }}
+    secrets: inherit
+
+  # The public AMO listing. Like the Chrome store, it runs after the release is
+  # public, so a rejected submission never holds back the GitHub release and
+  # the job can be re-dispatched on its own.
+  firefox-amo:
+    needs: [release-please, publish]
+    uses: ./.github/workflows/firefox-amo.yml
     with:
       version: ${{ needs.release-please.outputs.version }}
     secrets: inherit

@@ -10,7 +10,7 @@ GITHUB_REPO = ikari-software/turboweb-mcp
 # /usr/local. Override with `make install PREFIX=/path`.
 PREFIX ?= $(shell brew --prefix 2>/dev/null || echo /usr/local)
 
-.PHONY: build install release notarize-darwin clean test test-go test-extension testpages extension extension-watch extension-zip extension-xpi chrome-store firefox-updates-json watch
+.PHONY: build install release notarize-darwin clean test test-go test-extension testpages extension extension-watch extension-zip extension-xpi chrome-store firefox-amo firefox-updates-json watch
 
 # Local dev binary lives in bin/. Release archives (zips, signed .xpi,
 # cross-compiled binaries) live in dist/.
@@ -177,6 +177,31 @@ extension-xpi: extension
 		find dist -maxdepth 1 -name "*-$(VERSION).xpi" \
 			-not -name "$(BINARY)-extension-firefox-*" \
 			-exec mv {} "dist/$(BINARY)-extension-firefox-$(VERSION).xpi" \; ; \
+	fi
+
+# Submit extension/dist/firefox-amo/ to the public addons.mozilla.org listing.
+# That build is a separate add-on (its own ID, no update_url), because AMO
+# rejects listed add-ons with an update_url and will not take one version
+# number in both channels of the same add-on. The listing text, category,
+# licence and reviewer notes come from extension/amo-metadata.json.
+# --approval-timeout=0 submits for review and returns without waiting: AMO
+# signs listed versions only after review and serves them to users itself, so
+# there is nothing to upload to the GitHub release. Not part of `make release`;
+# the firefox-amo workflow runs it after the release is public. Skips without
+# AMO credentials, like extension-xpi.
+firefox-amo: extension
+	@if [ -z "$$WEB_EXT_API_KEY" ] || [ -z "$$WEB_EXT_API_SECRET" ]; then \
+		echo "firefox-amo: skipping (WEB_EXT_API_KEY / WEB_EXT_API_SECRET not set)"; \
+	else \
+		mkdir -p dist/amo && \
+		cd extension && npx --no-install web-ext sign \
+			--source-dir=dist/firefox-amo \
+			--artifacts-dir=../dist/amo \
+			--channel=listed \
+			--amo-metadata=amo-metadata.json \
+			--approval-timeout=0 \
+			--api-key="$$WEB_EXT_API_KEY" \
+			--api-secret="$$WEB_EXT_API_SECRET"; \
 	fi
 
 # Generate dist/firefox-updates.json from the freshly signed XPI. Firefox
