@@ -49,6 +49,21 @@ TurboWeb MCP drives a real browser from an MCP client — and shows you what it 
 
 The extension is one half of a pair. It connects to a companion MCP server running on your own machine, which speaks to an AI editor over stdio — Claude Code, Cursor, Claude Desktop, or anything else that speaks the Model Context Protocol. Your editor asks, the server relays, the extension acts.
 
+GET STARTED
+
+The extension does nothing on its own: it needs the TurboWeb MCP server running on your computer. Setup takes a couple of minutes.
+
+Quickest: the website has a prompt you can paste into your AI agent, and it installs everything for you:
+https://ikari-software.github.io/turboweb-mcp/
+
+By hand:
+
+1. Download the server for your system from the latest release:
+https://github.com/ikari-software/turboweb-mcp/releases/latest
+Pick turboweb-mcp-by-ikari-darwin-arm64 (Apple Silicon Mac), -linux-amd64, -windows-amd64.exe or -windows-arm64.exe. Rename it to turboweb-mcp-by-ikari (keep .exe on Windows), make it executable and put it on your PATH.
+2. Add it to your MCP client. In Claude Code: claude mcp add --scope user turboweb -- turboweb-mcp-by-ikari. In Cursor, Claude Desktop and others, add an mcpServers entry whose command is turboweb-mcp-by-ikari.
+3. Ask your agent to list your browser tabs. The first time an agent connects, the extension asks whether to let it in, and nothing runs until you say yes.
+
 THE PART YOU CAN WATCH
 
 Every action is visible on the page: a badge, an animated cursor that arcs to its target, and a ripple whose colour names the verb — orange for clicks, blue for typing, green for scrolling, purple for navigation, red for errors. Reads get their own treatment: text-search and text-extraction tools sweep a loupe across each match, and the interactive map flashes an outline over every clickable element on the page. The cursor fades out after 45 seconds idle.
@@ -119,6 +134,11 @@ https://ikari-software.github.io/turboweb-mcp/privacy.html
 ```
 
 ## Support / homepage
+
+The store shows the description as plain text: no Markdown, no HTML, and URLs
+are not clickable, so the description gives each URL on its own line. The
+Homepage URL field is set to the website but the store does not show it on the
+listing; only a verified **Official URL** would appear there.
 
 ```
 https://ikari-software.github.io/turboweb-mcp/
