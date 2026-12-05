@@ -171,13 +171,15 @@ func registerDomTools(s *server.MCPServer) {
 
 	// --- query_elements ---
 	addTool(s,
-		mcp.NewTool("query_elements",
-			mcp.WithDescription("Query elements by CSS selector. Returns matching elements with positions, text, and attributes."),
-			mcp.WithString("selector", mcp.Required(), mcp.Description("CSS selector")),
+		withTargeting(queryTargeting, mcp.NewTool("query_elements",
+			mcp.WithDescription("Query elements by CSS selector and/or text. Returns matching elements with positions, text, and attributes. "+
+				"text/textRegex filter by the element's text (links and buttons by their label, e.g. textRegex \"/pinout|FG484/i\"), "+
+				"within limits the search to the row or card containing some text, nth returns just one match."),
+			mcp.WithString("selector", mcp.Description("CSS selector. Optional when text/textRegex/within is given.")),
 			mcp.WithNumber("limit", mcp.Description("Max elements to return (default 50)")),
 			tabIDParam(),
 			frameOpt(),
-		),
+		)),
 		handleQueryElements,
 	)
 

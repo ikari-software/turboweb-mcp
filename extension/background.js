@@ -1928,6 +1928,16 @@ async function adaptScript(tabId, code, persist = false) {
   return results[0]?.result || { error: 'No result' };
 }
 
+// The shared element-targeting fields (turboweb-ai5.1) that click,
+// fill_input and query_elements forward to the content script's resolver.
+// Plain data — selectors, substrings and regex sources — never code.
+function targetingParams(params) {
+  return {
+    text: params.text, textRegex: params.textRegex,
+    visibleOnly: params.visibleOnly, nth: params.nth, within: params.within,
+  };
+}
+
 /**
  * Main command dispatcher. Routes incoming WS actions to the appropriate handler:
  * - Background-handled: list_tabs, navigate, screenshot, execute_js, adapt_script, turbo_snapshot
@@ -1998,6 +2008,13 @@ async function dispatch(action, params) {
 
     case 'wake_tab':
       return await wakeTab(params.tabId, params.timeoutMs);
+
+    case 'tab_url': {
+      // The server's expectUrl guard (turboweb-ai5.12): where is this tab now?
+      const tid = await resolveTab(params.tabId);
+      const tab = await chrome.tabs.get(tid);
+      return { url: tab.url || tab.pendingUrl || '', title: tab.title, status: tab.status };
+    }
 
     case 'navigate': {
       const tid = await resolveTab(params.tabId);
@@ -2109,7 +2126,9 @@ async function dispatch(action, params) {
       return await toContent(params.tabId, 'list_frames');
 
     case 'query_elements':
-      return await toContent(params.tabId, 'query_elements', { selector: params.selector, limit: params.limit, frame: params.frame });
+      return await toContent(params.tabId, 'query_elements', {
+        selector: params.selector, limit: params.limit, frame: params.frame, ...targetingParams(params),
+      });
 
     case 'page_capabilities': {
       const tid = await resolveTab(params.tabId);
@@ -2156,12 +2175,17 @@ async function dispatch(action, params) {
     }
 
     case 'click':
-      return await toContent(params.tabId, 'click', { selector: params.selector, x: params.x, y: params.y, frame: params.frame });
+      return await toContent(params.tabId, 'click', {
+        selector: params.selector, x: params.x, y: params.y, frame: params.frame, ...targetingParams(params),
+      });
 
     case 'type_text':
       return await toContent(params.tabId, 'type_text', {
         selector: params.selector, text: params.text,
         clear: params.clear, pressEnter: params.pressEnter, frame: params.frame,
+        // `text` is the text to type; the field matcher is targetText/targetTextRegex.
+        targetText: params.targetText, targetTextRegex: params.targetTextRegex,
+        within: params.within, nth: params.nth, visibleOnly: params.visibleOnly,
       });
 
     case 'scroll':
@@ -2186,7 +2210,8 @@ async function dispatch(action, params) {
 
     case 'fill_input':
       return await toContent(params.tabId, 'fill_input', {
-        selector: params.selector, value: params.value, frame: params.frame,
+        selector: params.selector, value: params.value, frame: params.frame, ...targetingParams(params),
+        optionText: params.optionText, optionRegex: params.optionRegex, blur: params.blur,
       });
 
     case 'inject_script':

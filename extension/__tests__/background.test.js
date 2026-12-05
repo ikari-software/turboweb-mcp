@@ -752,6 +752,18 @@ describe('dispatch', () => {
     expect(result.tabId).toBe(5);
   });
 
+  it('tab_url — reports the tab URL for the expectUrl guard', async () => {
+    chrome.tabs.get.mockResolvedValueOnce({ id: 9, url: 'https://www.pcbway.com/orderonline.aspx', title: 'Order', status: 'complete' });
+    const result = await api.dispatch('tab_url', { tabId: 9 });
+    expect(chrome.tabs.get).toHaveBeenCalledWith(9);
+    expect(result).toEqual({ url: 'https://www.pcbway.com/orderonline.aspx', title: 'Order', status: 'complete' });
+  });
+
+  it('tab_url — falls back to pendingUrl while the tab is loading', async () => {
+    chrome.tabs.get.mockResolvedValueOnce({ id: 9, url: '', pendingUrl: 'https://b.com/', status: 'loading' });
+    expect((await api.dispatch('tab_url', { tabId: 9 })).url).toBe('https://b.com/');
+  });
+
   it('page_reload — soft reload of active tab', async () => {
     chrome.tabs.query.mockResolvedValue([{ id: 7 }]);
     const result = await api.dispatch('page_reload', {});
