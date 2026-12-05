@@ -3300,6 +3300,288 @@
     };
   }
 
+  // --- page_fetch (turboweb-ai5.2) ---------------------------------------------
+  // Same-session HTTP issued from inside the page, so the request carries the
+  // page's origin and cookies. Everything here is fixed logic driven by data
+  // params (url, method, headers, form pairs…); nothing the server sends is ever
+  // evaluated. Replaces the execute_js `fetch(…, {credentials:'include'})`
+  // snippets (private quote endpoints, datasheet downloads, page-walk parsing).
+  const PAGE_FETCH_DEFAULT_MAX_BYTES = 1048576;      // 1 MB
+  const PAGE_FETCH_HARD_MAX_BYTES = 52428800;        // 50 MB
+  const PAGE_FETCH_DEFAULT_TIMEOUT_MS = 30000;
+  const PAGE_FETCH_SELECT_LIMIT = 50;
+
+  // Firefox: content.fetch() runs as the page (its origin, cookies and CSP);
+  // the content-script global fetch would carry the extension's principal.
+  // Chrome has no `content`, and its content-script fetch already acts as the page.
+  function pageFetchFn() {
+    try {
+      if (typeof content !== 'undefined' && content && typeof content.fetch === 'function') {
+        return { fn: (u, init) => content.fetch(u, init), pageCompartment: true };
+      }
+    } catch { /* not Firefox */ }
+    return { fn: (u, init) => fetch(u, init), pageCompartment: false };
+  }
+
+  // Name/value pairs a form would submit, mirroring jQuery's $.serialize():
+  // named, enabled, successful controls; checked boxes/radios only; every
+  // selected option of a multi-select; no files and no buttons. A non-<form>
+  // container (SPAs often skip <form>) is walked the same way.
+  function serializeFormPairs(el) {
+    const pairs = [];
+    if (el.tagName === 'FORM') {
+      for (const [k, v] of new FormData(el)) if (typeof v === 'string') pairs.push([k, v]);
+      return pairs;
+    }
+    for (const f of el.querySelectorAll('input, select, textarea')) {
+      if (!f.name || f.disabled) continue;
+      const type = (f.type || '').toLowerCase();
+      if (['file', 'submit', 'button', 'reset', 'image'].includes(type)) continue;
+      if ((type === 'checkbox' || type === 'radio') && !f.checked) continue;
+      if (f.tagName === 'SELECT') {
+        for (const o of f.selectedOptions) pairs.push([f.name, o.value]);
+        continue;
+      }
+      pairs.push([f.name, (type === 'checkbox' || type === 'radio') ? (f.value || 'on') : f.value]);
+    }
+    return pairs;
+  }
+
+  // Apply {name: value | [values] | null} overrides in place: null deletes the
+  // field, anything else replaces every pair of that name at the position of
+  // its first occurrence (or appends a new field).
+  function applyFormOverrides(pairs, overrides) {
+    if (!overrides || typeof overrides !== 'object') return pairs;
+    let out = pairs;
+    for (const [name, value] of Object.entries(overrides)) {
+      const at = out.findIndex(([k]) => k === name);
+      out = out.filter(([k]) => k !== name);
+      if (value === null || value === undefined) continue;
+      const add = (Array.isArray(value) ? value : [value]).map(v => [name, String(v)]);
+      out.splice(at < 0 ? out.length : at, 0, ...add);
+    }
+    return out;
+  }
+
+  function encodePairs(pairs) {
+    return pairs.map(([k, v]) => encodeURIComponent(k) + '=' + encodeURIComponent(v)).join('&').replace(/%20/g, '+');
+  }
+
+  function bytesToBase64(bytes) {
+    let s = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    }
+    return btoa(s);
+  }
+
+  // Read at most maxBytes of the body, streaming so a 2 GB download is not
+  // buffered just to be cut. Returns { bytes, truncated }.
+  async function readCapped(res, maxBytes) {
+    if (res.body && typeof res.body.getReader === 'function') {
+      const reader = res.body.getReader();
+      const chunks = [];
+      let total = 0, truncated = false;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const room = maxBytes - total;
+        if (value.length > room) {
+          if (room > 0) { chunks.push(value.subarray(0, room)); total += room; }
+          truncated = true;
+          try { await reader.cancel(); } catch { /* already closed */ }
+          break;
+        }
+        chunks.push(value);
+        total += value.length;
+      }
+      const bytes = new Uint8Array(total);
+      let o = 0;
+      for (const c of chunks) { bytes.set(c, o); o += c.length; }
+      return { bytes, truncated };
+    }
+    const all = new Uint8Array(await res.arrayBuffer());
+    return all.length > maxBytes
+      ? { bytes: all.subarray(0, maxBytes), truncated: true }
+      : { bytes: all, truncated: false };
+  }
+
+  function decodeText(bytes, contentType) {
+    const m = /charset=([^;]+)/i.exec(contentType || '');
+    try { return new TextDecoder(m ? m[1].trim().replace(/"/g, '') : 'utf-8').decode(bytes); }
+    catch { return new TextDecoder('utf-8').decode(bytes); }
+  }
+
+  // Parse an HTML response and return the matches of select.selector — the
+  // DOMParser pagination walk without the agent writing one.
+  function selectFromHTML(html, baseUrl, { selector, attrs, limit = PAGE_FETCH_SELECT_LIMIT } = {}) {
+    if (!selector) throw new Error('select.selector is required');
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    const els = doc.querySelectorAll(selector);
+    const want = Array.isArray(attrs) && attrs.length ? attrs : null;
+    const urlAttrs = new Set(['href', 'src', 'action', 'poster', 'data-src']);
+    const items = [];
+    for (const el of els) {
+      if (items.length >= limit) break;
+      const a = {};
+      const names = want || Array.from(el.attributes, x => x.name);
+      for (const n of names) {
+        const v = el.getAttribute(n);
+        if (v == null) continue;
+        let val = v;
+        if (urlAttrs.has(n)) { try { val = new URL(v, baseUrl).href; } catch { /* keep raw */ } }
+        a[n] = val.substring(0, 500);
+      }
+      items.push({
+        tag: el.tagName.toLowerCase(),
+        text: (el.textContent || '').replace(/\s+/g, ' ').trim().substring(0, 300),
+        attrs: a,
+      });
+    }
+    return { count: els.length, items };
+  }
+
+  async function pageFetchOne(p) {
+    const sources = ['body', 'form', 'formFrom'].filter(k => p[k] !== undefined && p[k] !== null);
+    if (sources.length > 1) throw new Error('give only one of body, form, formFrom (got ' + sources.join(', ') + ')');
+
+    let url = p.url;
+    let pairs = null;
+    if (p.formFrom) {
+      const { root } = frameCtx(p.frame);
+      const sel = p.formFrom.selector || 'form';
+      const formEl = root.querySelector(sel);
+      if (!formEl) throw new Error('formFrom: no element matches ' + JSON.stringify(sel));
+      pairs = applyFormOverrides(serializeFormPairs(formEl), p.formFrom.overrides);
+      if (!url && formEl.tagName === 'FORM') url = formEl.getAttribute('action') || location.href;
+    } else if (p.form) {
+      pairs = applyFormOverrides([], p.form);
+    }
+    if (!url) throw new Error('url is required');
+    const target = new URL(url, location.href);
+    const method = String(p.method || (sources.length ? 'POST' : 'GET')).toUpperCase();
+    const bodyless = method === 'GET' || method === 'HEAD';
+
+    const headers = {};
+    for (const [k, v] of Object.entries(p.headers || {})) headers[k] = String(v);
+    const hasHeader = (n) => Object.keys(headers).some(k => k.toLowerCase() === n);
+    let body;
+    if (pairs) {
+      if (bodyless) {
+        for (const [k, v] of pairs) target.searchParams.append(k, v);
+      } else {
+        body = encodePairs(pairs);
+        if (!hasHeader('content-type')) headers['Content-Type'] = 'application/x-www-form-urlencoded; charset=UTF-8';
+      }
+    } else if (p.body !== undefined && p.body !== null) {
+      if (bodyless) throw new Error(method + ' requests cannot carry a body; use form (query string) or another method');
+      body = String(p.body);
+    }
+
+    const responseType = p.responseType || 'text';
+    const maxBytes = Math.min(Math.max(1, Number(p.maxBytes) || PAGE_FETCH_DEFAULT_MAX_BYTES), PAGE_FETCH_HARD_MAX_BYTES);
+    const timeoutMs = Math.max(1, Number(p.timeoutMs) || PAGE_FETCH_DEFAULT_TIMEOUT_MS);
+
+    const { fn, pageCompartment } = pageFetchFn();
+    let init = { method, headers, credentials: p.credentials || 'include', redirect: 'follow' };
+    if (body !== undefined) init.body = body;
+    // Firefox: hand the page's fetch a page-compartment copy of init, or it
+    // cannot read the content script's object. AbortSignal does not clone, so
+    // the timeout below is enforced by a race there instead.
+    let controller = null;
+    if (pageCompartment && typeof cloneInto === 'function') {
+      init = cloneInto(init, window);
+    } else if (typeof AbortController === 'function') {
+      controller = new AbortController();
+      init.signal = controller.signal;
+    }
+    let timer;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        try { controller && controller.abort(); } catch { /* ignore */ }
+        reject(new Error('page_fetch timed out after ' + timeoutMs + 'ms: ' + target.href));
+      }, timeoutMs);
+    });
+
+    let res;
+    try {
+      try {
+        res = await Promise.race([fn(target.href, init), timeout]);
+      } catch (e) {
+        if (/timed out/.test(e.message)) throw e;
+        const cross = target.origin !== location.origin;
+        throw new Error('page_fetch ' + method + ' ' + target.href + ' failed: ' + e.message +
+          (cross ? ' — a cross-origin request needs the server to allow origin ' + location.origin +
+            ' (CORS); with credentials:"include" a wildcard Access-Control-Allow-Origin is refused, so try credentials:"omit"' : ''));
+      }
+
+      const respHeaders = {};
+      res.headers.forEach((v, k) => { respHeaders[k] = v; });
+      const contentType = res.headers.get('content-type') || '';
+      const out = {
+        url: res.url || target.href,
+        status: res.status,
+        statusText: res.statusText,
+        ok: res.ok,
+        redirected: !!res.redirected,
+        contentType,
+        headers: respHeaders,
+      };
+      if (responseType === 'headers' || method === 'HEAD') {
+        try { res.body && res.body.cancel && await res.body.cancel(); } catch { /* ignore */ }
+        return out;
+      }
+      const { bytes, truncated } = await Promise.race([readCapped(res, maxBytes), timeout]);
+      out.size = bytes.length;
+      out.truncated = truncated;
+      if (p.select) {
+        Object.assign(out, { selected: selectFromHTML(decodeText(bytes, contentType), out.url, p.select) });
+      } else if (responseType === 'base64') {
+        out.base64 = bytesToBase64(bytes);
+      } else if (responseType === 'json') {
+        const text = decodeText(bytes, contentType);
+        try { out.json = JSON.parse(text); }
+        catch (e) { out.jsonError = e.message; out.body = text.substring(0, 2000); }
+      } else {
+        out.body = decodeText(bytes, contentType);
+      }
+      return out;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // Batch mode: `requests` items inherit every top-level field they do not
+  // set themselves. delayMs staggers request starts (polite sweeps);
+  // concurrency caps how many are in flight. One failure never aborts the rest.
+  async function pageFetch(params = {}) {
+    if (!Array.isArray(params.requests)) return pageFetchOne(params);
+    const { requests, delayMs = 0, concurrency = 1, ...defaults } = params;
+    const results = new Array(requests.length);
+    let next = 0;
+    let lastStart = 0;
+    const worker = async () => {
+      while (next < requests.length) {
+        const i = next++;
+        if (delayMs > 0 && i > 0) {
+          const wait = lastStart + delayMs - Date.now();
+          lastStart = Date.now() + Math.max(0, wait);
+          if (wait > 0) await new Promise(r => setTimeout(r, wait));
+        } else {
+          lastStart = Date.now();
+        }
+        try {
+          results[i] = { index: i, ...(await pageFetchOne({ ...defaults, ...requests[i] })) };
+        } catch (e) {
+          results[i] = { index: i, error: e.message };
+        }
+      }
+    };
+    const n = Math.max(1, Math.min(Number(concurrency) || 1, requests.length || 1));
+    await Promise.all(Array.from({ length: n }, worker));
+    return { count: requests.length, failed: results.filter(r => r && r.error).length, results };
+  }
+
   // --- Cross-origin frame probe ack ---
   // When our parent frame's content script posts a nonce into us (during
   // selector→frameId resolution), ack to the background, which reads our
@@ -3403,6 +3685,7 @@
       dom_mutations_mark: () => domMutationsMark(),
       dom_mutations_since: (p) => domMutationsSince(p),
       screenshot_diff_meta: (p) => screenshotDiffMeta(p),
+      page_fetch: (p) => pageFetch(p),
     };
 
     const handler = handlers[msg.action];

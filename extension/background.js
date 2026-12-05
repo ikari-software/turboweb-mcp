@@ -1077,6 +1077,7 @@ async function ensureContentScript(tabId) {
 const FRAME_LOCAL_ACTIONS = new Set([
   'extract_text', 'find_text', 'inspect', 'get_interactive_map', 'query_elements',
   'click', 'type_text', 'fill_input', 'scroll', 'scroll_into_view', 'get_html', 'get_page_structure',
+  'page_fetch',
 ]);
 
 // Actions that legitimately receive a `frame` param but resolve it themselves in
@@ -2188,6 +2189,17 @@ async function dispatch(action, params) {
       return await toContent(params.tabId, 'fill_input', {
         selector: params.selector, value: params.value, frame: params.frame,
       });
+
+    // page_fetch (turboweb-ai5.2): same-session HTTP issued by the content
+    // script of the (optionally framed) page, so it carries that document's
+    // origin and cookies. Only data fields are forwarded.
+    case 'page_fetch': {
+      const keys = ['url', 'method', 'headers', 'body', 'form', 'formFrom', 'credentials',
+        'responseType', 'maxBytes', 'timeoutMs', 'select', 'requests', 'delayMs', 'concurrency', 'frame'];
+      const fwd = {};
+      for (const k of keys) if (params[k] !== undefined) fwd[k] = params[k];
+      return await toContent(params.tabId, 'page_fetch', fwd);
+    }
 
     case 'inject_script':
       return await toContent(params.tabId, 'inject_script', { code: params.code });
