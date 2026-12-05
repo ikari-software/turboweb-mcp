@@ -2113,7 +2113,7 @@ async function dispatch(action, params) {
 
     case 'page_capabilities': {
       const tid = await resolveTab(params.tabId);
-      const page = await toContent(tid, 'page_capabilities');
+      const page = await toContent(tid, 'page_capabilities', { textHead: params.textHead });
       // The CSP eval probe must run in the page's MAIN world: execute_js runs
       // there and the page's own CSP (not the extension's) governs eval. A
       // strict script-src without 'unsafe-eval' makes execute_js silently

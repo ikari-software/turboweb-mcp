@@ -721,7 +721,7 @@
   // time. The CSP-eval check is deliberately NOT done here: content scripts
   // run in an isolated world the page CSP does not govern, so background.js
   // probes the page's MAIN world for that and merges it into the result.
-  function pageCapabilities() {
+  function pageCapabilities({ textHead = 0 } = {}) {
     const q = (s) => { try { return document.querySelector(s); } catch { return null; } };
 
     let framework = 'unknown';
@@ -735,12 +735,84 @@
       if (el.shadowRoot) shadowRoots++;
     }
 
-    return {
+    const frameEls = [...document.querySelectorAll('iframe,frame')];
+    const bodyText = document.body ? (document.body.innerText ?? document.body.textContent ?? '') : '';
+    const head = Math.max(0, Math.min(Number(textHead) || 0, 20000));
+    let hasFocus = false;
+    try { hasFocus = document.hasFocus(); } catch { hasFocus = false; }
+
+    const out = {
+      // Page status: the fields agents kept hand-probing (title, url,
+      // readyState, body text length) so one call answers "where am I and
+      // has it loaded?".
+      url: location.href,
+      title: document.title,
+      readyState: document.readyState,
+      contentType: document.contentType || undefined,
+      visibilityState: document.visibilityState,
+      hasFocus,
+      bodyTextLength: bodyText.length,
       framework,
       monaco_present: !!(window.monaco || q('.monaco-editor')),
-      iframes_count: document.querySelectorAll('iframe,frame').length,
+      iframes_count: frameEls.length,
+      iframes: frameEls.slice(0, 20).map((el) => ({
+        selector: sel(el),
+        src: el.getAttribute('src') || undefined,
+        name: el.getAttribute('name') || undefined,
+      })),
       shadow_roots_count: shadowRoots,
+      meta_http_equiv: [...document.querySelectorAll('meta[http-equiv]')].slice(0, 20).map((m) => ({
+        httpEquiv: m.getAttribute('http-equiv'),
+        content: (m.getAttribute('content') || '').substring(0, 300),
+      })),
+      layout: layoutMetrics(),
     };
+    if (head > 0) out.textHead = bodyText.substring(0, head);
+    return out;
+  }
+
+  // Document scroll metrics plus the elements responsible for horizontal
+  // overflow. An "offender" sticks out past the right edge of the layout
+  // viewport and its parent does not, so a wide wrapper and everything inside
+  // it count once (the wrapper). The worst five come back, by overshoot.
+  function layoutMetrics() {
+    const de = document.documentElement;
+    const clientWidth = de.clientWidth;
+    const metrics = {
+      clientWidth,
+      clientHeight: de.clientHeight,
+      scrollWidth: de.scrollWidth,
+      scrollHeight: de.scrollHeight,
+      scrollX: Math.round(window.scrollX || 0),
+      scrollY: Math.round(window.scrollY || 0),
+      overflowX: de.scrollWidth > clientWidth,
+      offenders: [],
+    };
+    if (!clientWidth || !document.body) return metrics;
+    const sx = window.scrollX || 0;
+    const past = new Set();
+    const all = document.body.querySelectorAll('*');
+    if (all.length > 20000) { metrics.offendersSkipped = 'too many elements'; return metrics; }
+    for (const el of all) {
+      const r = el.getBoundingClientRect();
+      if (r.width < 1 || r.height < 1) continue;
+      if (r.right + sx > clientWidth + 1) past.add(el);
+    }
+    const roots = [];
+    for (const el of past) {
+      if (past.has(el.parentElement)) continue;
+      const r = el.getBoundingClientRect();
+      roots.push({ el, right: Math.round(r.right + sx), width: Math.round(r.width) });
+    }
+    roots.sort((a, b) => b.right - a.right);
+    metrics.offenders = roots.slice(0, 5).map(({ el, right, width }) => ({
+      selector: sel(el),
+      tag: el.tagName.toLowerCase(),
+      right,
+      width,
+      overflowBy: right - clientWidth,
+    }));
+    return metrics;
   }
 
   // Resolve a CSS selector preferring the first visible match when multiple
@@ -3387,7 +3459,7 @@
       list_frames: () => listFrames(),
       navigate_frame: (p) => navigateFrame(p),
       inspect_form: (p) => inspectForm(p),
-      page_capabilities: () => pageCapabilities(),
+      page_capabilities: (p) => pageCapabilities(p),
       click: (p) => clickElement(p),
       prepare_for_user_click: (p) => prepareForUserClick(p),
       type_text: (p) => typeText(p),

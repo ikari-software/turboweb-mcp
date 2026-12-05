@@ -184,11 +184,17 @@ func registerDomTools(s *server.MCPServer) {
 	// --- page_capabilities ---
 	addTool(s,
 		mcp.NewTool("page_capabilities",
-			mcp.WithDescription("Probe what the current page supports before automating it. Returns "+
-				"cdp_available (whether cdp_* tools work), csp_allows_eval (whether execute_js works "+
-				"— strict CSPs block it), framework (react/vue/svelte/angular/unknown), monaco_present, "+
-				"iframes_count, and shadow_roots_count. Call this first when a page fights automation."),
+			mcp.WithDescription("Probe the page's status and what it supports, in one call. Returns "+
+				"url, title, readyState, contentType, visibilityState, hasFocus and bodyTextLength "+
+				"(use it to check where a tab is and whether it has loaded); cdp_available (whether "+
+				"cdp_* tools work), csp_allows_eval (whether execute_js works — strict CSPs block it), "+
+				"framework (react/vue/svelte/angular/unknown), monaco_present, iframes_count plus "+
+				"iframes[{selector, src, name}], shadow_roots_count, meta_http_equiv[], and layout "+
+				"{clientWidth, clientHeight, scrollWidth, scrollHeight, scrollX, scrollY, overflowX, "+
+				"offenders[]} where offenders are up to 5 elements sticking out past the right edge. "+
+				"Pass textHead to also get the first N characters of the page's visible text."),
 			tabIDParam(),
+			mcp.WithNumber("textHead", mcp.Description("Also return the first N characters of the page's visible text as textHead (default 0 = omit, max 20000)")),
 		),
 		handlePageCapabilities,
 	)
