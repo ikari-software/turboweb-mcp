@@ -167,6 +167,11 @@ func addTool(s *server.MCPServer, tool mcp.Tool, handler server.ToolHandlerFunc)
 		if !slices.Contains(tool.InputSchema.Required, "tabId") {
 			tool.InputSchema.Required = append(tool.InputSchema.Required, "tabId")
 		}
+		// expectUrl guard: inside requireTabID, so it only runs with a valid tabId.
+		if _, exists := tool.InputSchema.Properties[expectURLParamName]; !exists {
+			expectURLParam()(&tool)
+		}
+		handler = requireExpectedURL(tool.Name, handler)
 		handler = requireTabID(tool.Name, handler)
 	}
 	// Catch jQuery/Playwright text pseudo-classes in selectors before the

@@ -2009,6 +2009,13 @@ async function dispatch(action, params) {
     case 'wake_tab':
       return await wakeTab(params.tabId, params.timeoutMs);
 
+    case 'tab_url': {
+      // The server's expectUrl guard (turboweb-ai5.12): where is this tab now?
+      const tid = await resolveTab(params.tabId);
+      const tab = await chrome.tabs.get(tid);
+      return { url: tab.url || tab.pendingUrl || '', title: tab.title, status: tab.status };
+    }
+
     case 'navigate': {
       const tid = await resolveTab(params.tabId);
       await chrome.tabs.update(tid, { url: params.url });
