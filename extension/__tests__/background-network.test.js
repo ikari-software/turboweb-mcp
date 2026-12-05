@@ -12,7 +12,7 @@ beforeAll(() => {
   globalThis.fetch = vi.fn();
   const filePath = path.resolve(__dirname, '../background.js');
   let code = fs.readFileSync(filePath, 'utf8');
-  code += '\nglobalThis.__bgNetAPI = { dispatch, FRAME_LOCAL_ACTIONS };';
+  code += '\nglobalThis.__bgNetAPI = { dispatch, FRAME_LOCAL_ACTIONS, dialogShimMain };';
   new vm.Script(code, { filename: filePath }).runInThisContext();
   api = globalThis.__bgNetAPI;
 });
@@ -105,5 +105,121 @@ describe('wait_for loop', () => {
 
   it('wait_check is frame-local', () => {
     expect(api.FRAME_LOCAL_ACTIONS.has('wait_check')).toBe(true);
+  });
+});
+
+describe('handle_dialogs via CDP', () => {
+  function cdpOk() {
+    chrome.debugger.sendCommand.mockImplementation((_t, _m, _p, cb) => { if (cb) cb({}); });
+  }
+  const opened = (tabId, params) => chrome.debugger.onEvent._fire({ tabId }, 'Page.javascriptDialogOpening', params);
+  const answers = () => chrome.debugger.sendCommand.mock.calls.filter(c => c[1] === 'Page.handleJavaScriptDialog');
+
+  it('record: logs, acknowledges alerts, cancels confirm and prompt', async () => {
+    cdpOk();
+    const r = await api.dispatch('handle_dialogs', { tabId: 21, mode: 'record' });
+    expect(r).toMatchObject({ tabId: 21, mode: 'record', via: 'cdp', dialogs: [] });
+    expect(chrome.debugger.sendCommand.mock.calls.some(c => c[1] === 'Page.enable')).toBe(true);
+
+    opened(21, { type: 'alert', message: 'Please choose a quantity', url: 'https://pcb/x' });
+    opened(21, { type: 'confirm', message: 'Delete order?' });
+    opened(21, { type: 'prompt', message: 'Name?', defaultPrompt: 'x' });
+    expect(answers().map(c => c[2])).toEqual([{ accept: true }, { accept: false }, { accept: false }]);
+
+    const log = await api.dispatch('handle_dialogs', { tabId: 21, clear: true });
+    expect(log.dialogs.map(d => [d.type, d.message, d.handled])).toEqual([
+      ['alert', 'Please choose a quantity', 'accepted'],
+      ['confirm', 'Delete order?', 'dismissed'],
+      ['prompt', 'Name?', 'dismissed'],
+    ]);
+    expect(log.cleared).toBe(3);
+    expect((await api.dispatch('handle_dialogs', { tabId: 21 })).dialogs).toEqual([]);
+  });
+
+  it('accept answers prompts with promptText; off stops handling', async () => {
+    cdpOk();
+    await api.dispatch('handle_dialogs', { tabId: 22, mode: 'accept', promptText: '42' });
+    opened(22, { type: 'prompt', message: 'How many?', defaultPrompt: '1' });
+    expect(answers().at(-1)[2]).toEqual({ accept: true, promptText: '42' });
+
+    await api.dispatch('handle_dialogs', { tabId: 22, mode: 'off' });
+    const before = answers().length;
+    opened(22, { type: 'alert', message: 'left for the human' });
+    expect(answers().length).toBe(before);
+  });
+
+  it('ignores dialogs on tabs it was not asked to handle', async () => {
+    cdpOk();
+    opened(999, { type: 'alert', message: 'x' });
+    expect(answers()).toHaveLength(0);
+  });
+
+  it('rejects an unknown mode', async () => {
+    await expect(api.dispatch('handle_dialogs', { tabId: 23, mode: 'maybe' })).rejects.toThrow(/mode must be/);
+  });
+});
+
+describe('handle_dialogs via the page backend', () => {
+  it('falls back to the bundled MAIN-world function when the debugger cannot attach', async () => {
+    chrome.debugger.attach.mockRejectedValue(new Error('Cannot attach to this target'));
+    chrome.scripting.executeScript.mockResolvedValue([
+      { frameId: 0, result: { mode: 'record', log: [] } },
+    ]);
+    const r = await api.dispatch('handle_dialogs', { tabId: 31, mode: 'record' });
+    expect(r.via).toBe('page');
+    const call = chrome.scripting.executeScript.mock.calls[0][0];
+    expect(call.world).toBe('MAIN');
+    expect(call.func).toBe(api.dialogShimMain);
+    expect(call.args).toEqual(['record', null]);
+    expect(call.target).toEqual({ tabId: 31, allFrames: true });
+
+    // Reading drains the frames' logs into the background log.
+    chrome.scripting.executeScript.mockResolvedValue([
+      { frameId: 0, result: { mode: 'record', log: [{ type: 'alert', message: 'top' }] } },
+      { frameId: 4, result: { mode: 'record', log: [{ type: 'confirm', message: 'framed' }] } },
+    ]);
+    const log = await api.dispatch('handle_dialogs', { tabId: 31 });
+    expect(chrome.scripting.executeScript.mock.calls.at(-1)[0].args).toEqual([null, null]);
+    expect(log.dialogs).toEqual([{ type: 'alert', message: 'top' }, { type: 'confirm', message: 'framed', frameId: 4 }]);
+  });
+
+  it('re-applies the mode after a navigation', async () => {
+    chrome.debugger.attach.mockRejectedValue(new Error('no'));
+    chrome.scripting.executeScript.mockResolvedValue([{ frameId: 0, result: { mode: 'dismiss', log: [] } }]);
+    await api.dispatch('handle_dialogs', { tabId: 32, mode: 'dismiss' });
+    chrome.scripting.executeScript.mockClear();
+    chrome.tabs.onUpdated._fire(32, { status: 'complete' });
+    expect(chrome.scripting.executeScript).toHaveBeenCalledTimes(1);
+    expect(chrome.scripting.executeScript.mock.calls[0][0].args).toEqual(['dismiss', null]);
+  });
+});
+
+describe('dialogShimMain (runs in the page MAIN world)', () => {
+  it('wraps, logs, answers per mode, and restores on off', () => {
+    const native = { alert: window.alert, confirm: window.confirm, prompt: window.prompt };
+    api.dialogShimMain('record', null);
+    expect(window.alert('hi')).toBeUndefined();
+    expect(window.confirm('sure?')).toBe(false);
+    expect(window.prompt('name?', 'd')).toBeNull();
+    let r = api.dialogShimMain(null);
+    expect(r.mode).toBe('record');
+    expect(r.log.map(e => [e.type, e.message, e.handled])).toEqual([
+      ['alert', 'hi', 'accepted'], ['confirm', 'sure?', 'dismissed'], ['prompt', 'name?', 'dismissed'],
+    ]);
+    expect(api.dialogShimMain(null).log).toEqual([]); // drained
+
+    api.dialogShimMain('accept', 'yes');
+    expect(window.confirm('ok?')).toBe(true);
+    expect(window.prompt('q', 'dflt')).toBe('yes');
+    api.dialogShimMain('accept', null);
+    expect(window.prompt('q', 'dflt')).toBe('dflt');
+    r = api.dialogShimMain('dismiss', null);
+    expect(r.log.at(-1)).toMatchObject({ type: 'prompt', response: 'dflt' });
+    expect(window.confirm('ok?')).toBe(false);
+
+    api.dialogShimMain('off', null);
+    expect(window.alert).toBe(native.alert);
+    expect(window.confirm).toBe(native.confirm);
+    expect(window.prompt).toBe(native.prompt);
   });
 });

@@ -1929,6 +1929,170 @@ async function adaptScript(tabId, code, persist = false) {
   return results[0]?.result || { error: 'No result' };
 }
 
+// --- handle_dialogs (turboweb-ai5.8) ----------------------------------------
+// Record, accept or dismiss the page's alert/confirm/prompt dialogs so they
+// never block the agent. Two backends, chosen per tab when first armed:
+//   cdp  — Chrome: Page.javascriptDialogOpening + Page.handleJavaScriptDialog.
+//          Sees every frame, dialogs during page load, and beforeunload.
+//   page — no chrome.debugger (Firefox) or attach refused (DevTools open):
+//          dialogShimMain below, a function bundled with the extension, runs
+//          in the page's MAIN world and wraps alert/confirm/prompt. It takes
+//          only data (mode, promptText). It is re-applied after navigations;
+//          dialogs raised before that, and beforeunload, are not caught.
+// Modes: accept (OK; prompts get promptText or their default), dismiss
+// (Cancel), record (log and close: alerts are acknowledged, confirm/prompt
+// are cancelled so nothing is agreed to on the user's behalf, beforeunload
+// is allowed so a requested navigation proceeds), off (stop handling).
+const DIALOG_MODES = ['record', 'accept', 'dismiss', 'off'];
+const DIALOG_LOG_MAX = 200;
+const dialogState = new Map(); // tabId → { mode, promptText, via, log: [] }
+let dialogListenersInstalled = false;
+
+function dialogAccepts(mode, type) {
+  if (mode === 'accept') return true;
+  if (mode === 'dismiss') return false;
+  return type === 'alert' || type === 'beforeunload';
+}
+
+function pushDialog(st, entry) {
+  st.log.push(entry);
+  if (st.log.length > DIALOG_LOG_MAX) st.log.splice(0, st.log.length - DIALOG_LOG_MAX);
+}
+
+function installDialogListeners() {
+  if (dialogListenersInstalled) return;
+  dialogListenersInstalled = true;
+  chrome.debugger?.onEvent?.addListener((source, method, params) => {
+    if (method !== 'Page.javascriptDialogOpening') return;
+    const tid = source?.tabId;
+    const st = dialogState.get(tid);
+    if (!st || st.via !== 'cdp' || st.mode === 'off') return;
+    const accept = dialogAccepts(st.mode, params.type);
+    const entry = {
+      type: params.type, message: params.message || '', defaultValue: params.defaultPrompt || '',
+      url: params.url, ts: Date.now(), handled: accept ? 'accepted' : 'dismissed',
+    };
+    const args = { accept };
+    if (accept && params.type === 'prompt') {
+      args.promptText = st.promptText ?? params.defaultPrompt ?? '';
+      entry.response = args.promptText;
+    }
+    pushDialog(st, entry);
+    chrome.debugger.sendCommand({ tabId: tid }, 'Page.handleJavaScriptDialog', args, () => {
+      if (chrome.runtime.lastError) entry.handled = 'failed: ' + chrome.runtime.lastError.message;
+    });
+  });
+  // A detached debugger (user cancelled the banner, cdp_detach) stops the cdp
+  // backend; the next handle_dialogs call with a mode re-arms.
+  chrome.debugger?.onDetach?.addListener((source) => {
+    const st = dialogState.get(source?.tabId);
+    if (st && st.via === 'cdp') { st.via = null; st.detached = true; }
+  });
+  // Page backend: a navigation drops the MAIN-world wrapper; put it back.
+  chrome.tabs.onUpdated.addListener((tabId, info) => {
+    const st = dialogState.get(tabId);
+    if (!st || st.via !== 'page' || st.mode === 'off') return;
+    if (info.status === 'loading' || info.status === 'complete') {
+      applyDialogShim(tabId, st).catch(() => { /* page not scriptable yet */ });
+    }
+  });
+  chrome.tabs.onRemoved.addListener((tabId) => { dialogState.delete(tabId); });
+}
+
+// Runs in the page's MAIN world (serialized by chrome.scripting, so it must
+// be self-contained). Applies `mode` (null = leave as is) and returns, then
+// clears, the dialogs logged since the last call.
+function dialogShimMain(mode, promptText) {
+  const KEY = Symbol.for('turboweb.dialogs');
+  let st = window[KEY];
+  if (!st) {
+    st = {
+      log: [], mode: 'off', promptText: null,
+      orig: { alert: window.alert, confirm: window.confirm, prompt: window.prompt },
+    };
+    Object.defineProperty(window, KEY, { value: st, configurable: true });
+  }
+  const accepts = (type) => st.mode === 'accept' || (st.mode === 'record' && type === 'alert');
+  const note = (type, message, defaultValue, response) => {
+    const accepted = accepts(type);
+    const entry = { type, message: String(message ?? ''), defaultValue: String(defaultValue ?? ''), url: location.href, ts: Date.now(), handled: accepted ? 'accepted' : 'dismissed' };
+    if (response !== undefined) entry.response = response;
+    st.log.push(entry);
+    if (st.log.length > 200) st.log.shift();
+    return accepted;
+  };
+  if (mode) {
+    st.mode = mode;
+    st.promptText = typeof promptText === 'string' ? promptText : null;
+    if (mode === 'off') {
+      window.alert = st.orig.alert;
+      window.confirm = st.orig.confirm;
+      window.prompt = st.orig.prompt;
+    } else {
+      window.alert = function alert(message) { note('alert', message, ''); };
+      window.confirm = function confirm(message) { return note('confirm', message, ''); };
+      window.prompt = function prompt(message, defaultValue) {
+        const value = st.promptText ?? (defaultValue == null ? '' : String(defaultValue));
+        const ok = accepts('prompt');
+        note('prompt', message, defaultValue, ok ? value : null);
+        return ok ? value : null;
+      };
+    }
+  }
+  return { mode: st.mode, log: st.log.splice(0) };
+}
+
+// Apply the tab's mode in every frame and move what the frames logged into
+// the background's log (which, unlike the page's, survives navigations).
+async function applyDialogShim(tid, st, setMode = true) {
+  const results = await chrome.scripting.executeScript({
+    target: { tabId: tid, allFrames: true },
+    func: dialogShimMain,
+    args: [setMode ? st.mode : null, st.promptText],
+    world: 'MAIN',
+  });
+  for (const r of results || []) {
+    for (const entry of r?.result?.log || []) {
+      if (r.frameId) entry.frameId = r.frameId;
+      pushDialog(st, entry);
+    }
+  }
+}
+
+async function armDialogs(tid) {
+  installDialogListeners();
+  if (chrome?.debugger) {
+    try {
+      await ensureDebugger(tid);
+      await cdpSend(tid, 'Page.enable');
+      return 'cdp';
+    } catch { /* DevTools open, policy, restricted page: use the page backend */ }
+  }
+  return 'page';
+}
+
+async function handleDialogs(params = {}) {
+  const tid = await resolveTab(params.tabId);
+  const mode = params.mode;
+  let st = dialogState.get(tid);
+  if (mode !== undefined && mode !== null && mode !== '') {
+    if (!DIALOG_MODES.includes(mode)) throw new Error('mode must be one of ' + DIALOG_MODES.join(', '));
+    if (!st) { st = { mode: 'off', promptText: null, via: null, log: [] }; dialogState.set(tid, st); }
+    st.mode = mode;
+    st.promptText = typeof params.promptText === 'string' ? params.promptText : null;
+    if (mode !== 'off' && !st.via) { st.via = await armDialogs(tid); st.detached = false; }
+    if (st.via === 'page') await applyDialogShim(tid, st, true);
+  } else if (st && st.via === 'page') {
+    try { await applyDialogShim(tid, st, false); } catch { /* page not scriptable: return what we have */ }
+  }
+  const dialogs = st ? st.log.slice() : [];
+  if (params.clear && st) st.log.length = 0;
+  const out = { tabId: tid, mode: st?.mode || 'off', via: st?.via || null, dialogs };
+  if (st?.detached) out.note = 'The debugger was detached, so dialogs are no longer handled; call again with a mode to re-arm.';
+  if (params.clear) out.cleared = dialogs.length;
+  return out;
+}
+
 // --- wait_for (turboweb-ai5.5) -----------------------------------------------
 // Polls until every given condition holds at once, or the timeout passes.
 // The loop lives here, not in the content script, because a navigation tears
@@ -2273,6 +2437,9 @@ async function dispatch(action, params) {
 
     case 'wait_for':
       return await waitFor(params);
+
+    case 'handle_dialogs':
+      return await handleDialogs(params);
 
     case 'inject_script':
       return await toContent(params.tabId, 'inject_script', { code: params.code });

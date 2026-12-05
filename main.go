@@ -117,6 +117,7 @@ func registerAllTools(s *server.MCPServer) {
 	registerFileTools(s)
 	registerFetchTools(s)
 	registerWaitTools(s)
+	registerDialogTools(s)
 	registerUpdateTools(s)
 	registerCustomTools(s)
 }
