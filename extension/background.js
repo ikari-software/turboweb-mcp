@@ -308,6 +308,7 @@ function connect() {
     try { installType = (await chrome.management?.getSelf?.())?.installType || ''; } catch (_) {}
     const version = chrome.runtime.getManifest?.()?.version || '';
     try { ws.send(JSON.stringify({ type: 'hello', ua: _helloUA, instance, version, installType })); } catch (_) {}
+    resendDialogsToDaemon();
   };
 
   ws.onmessage = async (event) => {
@@ -2099,24 +2100,57 @@ function targetingParams(params) {
   };
 }
 
-// --- handle_dialogs (turboweb-ai5.8) ----------------------------------------
-// Record, accept or dismiss the page's alert/confirm/prompt dialogs so they
-// never block the agent. Two backends, chosen per tab when first armed:
-//   cdp  — Chrome: Page.javascriptDialogOpening + Page.handleJavaScriptDialog.
-//          Sees every frame, dialogs during page load, and beforeunload.
-//   page — no chrome.debugger (Firefox) or attach refused (DevTools open):
-//          dialogShimMain below, a function bundled with the extension, runs
-//          in the page's MAIN world and wraps alert/confirm/prompt. It takes
-//          only data (mode, promptText). It is re-applied after navigations;
-//          dialogs raised before that, and beforeunload, are not caught.
+// --- handle_dialogs (turboweb-ai5.8, turboweb-ntb) ---------------------------
+// Native alert/confirm/prompt dialogs freeze the page's main thread, so any
+// call to that tab used to hang until it timed out, with no hint why. Dialogs
+// now announce themselves without the agent arming anything:
+//
+//   Observation is always on for every tab an agent works in (watchDialogs,
+//   started by dispatch). Two backends, picked per tab:
+//     cdp  — Chrome: Page.javascriptDialogOpening / javascriptDialogClosed.
+//            Sees every frame, page-load dialogs and beforeunload.
+//     page — no chrome.debugger (Firefox) or attach refused: dialogShimMain,
+//            a function bundled with the extension, runs in the page's MAIN
+//            world and wraps alert/confirm/prompt. It takes only data (mode,
+//            promptText) and never blocks: an unarmed dialog is logged and
+//            answered at once (alert acknowledged, confirm/prompt cancelled,
+//            marked deferred). Re-applied after navigations; it misses
+//            beforeunload and dialogs raised before it is back.
+//   An unarmed (or mode off) cdp dialog stays open: it is recorded as the
+//   tab's pending dialog, pushed to the daemon, and every call to the tab —
+//   already in flight or new — fails at once with a message naming it.
+//   handle_dialogs answers it after the fact. If nobody does, it is dismissed
+//   after dialogAutoDismissMs so neither the page nor the agent stays stuck.
+//
 // Modes: accept (OK; prompts get promptText or their default), dismiss
-// (Cancel), record (log and close: alerts are acknowledged, confirm/prompt
-// are cancelled so nothing is agreed to on the user's behalf, beforeunload
-// is allowed so a requested navigation proceeds), off (stop handling).
+// (Cancel), record (log and close: alerts acknowledged, confirm/prompt
+// cancelled, beforeunload allowed), off (leave dialogs to the human; cdp
+// dialogs still block-and-report). Unset = "unarmed".
 const DIALOG_MODES = ['record', 'accept', 'dismiss', 'off'];
 const DIALOG_LOG_MAX = 200;
-const dialogState = new Map(); // tabId → { mode, promptText, via, log: [] }
+const DIALOG_AUTO_DISMISS_DEFAULT_MS = 180000;
+const DIALOG_AUTO_DISMISS_MIN_MS = 5000;
+const DIALOG_AUTO_DISMISS_MAX_MS = 1800000;
+const DIALOG_WATCH_RETRY_MS = 10000;
+const DIALOG_ARM_TIMEOUT_MS = 3000;
+// Actions that never touch the page, so they stay usable while it is blocked.
+const DIALOG_EXEMPT_ACTIONS = new Set([
+  'handle_dialogs', 'list_tabs', 'open_tab', 'close_tabs', 'move_tabs', 'group_tabs',
+  'ungroup_tabs', 'approval_state', 'approve_agent',
+]);
+let dialogAutoDismissMs = DIALOG_AUTO_DISMISS_DEFAULT_MS;
+const dialogState = new Map();   // tabId → { mode, promptText, via, log, pending, … }
+const dialogWaiters = new Map(); // tabId → Set<reject> of calls in flight
 let dialogListenersInstalled = false;
+
+function dialogTab(tid) {
+  let st = dialogState.get(tid);
+  if (!st) {
+    st = { mode: 'unarmed', promptText: null, via: null, log: [], pending: null, pendingTimer: null, watchTriedAt: 0 };
+    dialogState.set(tid, st);
+  }
+  return st;
+}
 
 function dialogAccepts(mode, type) {
   if (mode === 'accept') return true;
@@ -2129,34 +2163,134 @@ function pushDialog(st, entry) {
   if (st.log.length > DIALOG_LOG_MAX) st.log.splice(0, st.log.length - DIALOG_LOG_MAX);
 }
 
+function describeDialog(d) {
+  const msg = String(d.message || '');
+  return `${d.type}(${JSON.stringify(msg.length > 200 ? msg.slice(0, 200) + '…' : msg)})`;
+}
+
+// The error every call to a blocked tab gets. "What to do:" makes
+// explainError pass it through without probing the (frozen) page.
+function dialogBlockedMessage(tid, d) {
+  const open = Math.max(0, Math.round((Date.now() - d.openedAt) / 1000));
+  const left = Math.max(0, Math.round((d.autoDismissAt - Date.now()) / 1000));
+  return `tab ${tid} is blocked by a native dialog: ${describeDialog(d)}, open ${open}s. ` +
+    'What to do: respond with handle_dialogs {respond:"accept"|"dismiss"} (add promptText for a prompt), ' +
+    'or set a mode such as {mode:"dismiss"} to answer it and later dialogs. ' +
+    `Unanswered, it is dismissed automatically in ${left}s.`;
+}
+
+function publicPending(d) {
+  if (!d) return null;
+  const { entry, ...rest } = d;
+  return rest;
+}
+
+// Tell the daemon, which refuses calls to a blocked tab before sending them.
+function pushDialogToDaemon(tid, d) {
+  try {
+    ws?.send(JSON.stringify({ type: 'dialog', tabId: tid, open: !!d, dialog: publicPending(d) || undefined }));
+  } catch { /* not connected: the extension-side check still applies */ }
+}
+
+// After a reconnect the daemon has forgotten; tell it again.
+function resendDialogsToDaemon() {
+  for (const [tid, st] of dialogState) if (st.pending) pushDialogToDaemon(tid, st.pending);
+}
+
+function rejectDialogWaiters(tid, err) {
+  const set = dialogWaiters.get(tid);
+  if (!set) return;
+  for (const reject of set) reject(err);
+  set.clear();
+}
+
+// Race a call against "a dialog opened on this tab", so a call that is
+// waiting on the frozen page fails at once instead of timing out.
+function raceDialog(tid, promise) {
+  let reject;
+  const blocked = new Promise((_, r) => { reject = r; });
+  let set = dialogWaiters.get(tid);
+  if (!set) dialogWaiters.set(tid, (set = new Set()));
+  set.add(reject);
+  promise.catch(() => { /* settled late, after the dialog error was returned */ });
+  return Promise.race([promise, blocked]).finally(() => set.delete(reject));
+}
+
+function clearPending(tid, st) {
+  if (!st.pending) return;
+  clearTimeout(st.pendingTimer);
+  st.pending = null;
+  st.pendingTimer = null;
+  pushDialogToDaemon(tid, null);
+}
+
+function answerDialog(tid, st, entry, accept, promptText, how) {
+  const args = { accept };
+  if (accept && entry.type === 'prompt') {
+    args.promptText = promptText ?? entry.defaultValue ?? '';
+    entry.response = args.promptText;
+  }
+  entry.handled = how || (accept ? 'accepted' : 'dismissed');
+  if (st.pending && st.pending.entry === entry) clearPending(tid, st);
+  return new Promise((resolve) => {
+    chrome.debugger.sendCommand({ tabId: tid }, 'Page.handleJavaScriptDialog', args, () => {
+      const err = chrome.runtime.lastError;
+      if (err) entry.handled = 'failed: ' + err.message;
+      resolve(!err);
+    });
+  });
+}
+
+function onDialogOpening(tid, params) {
+  const st = dialogTab(tid);
+  if (!st.via) st.via = 'cdp';
+  const entry = {
+    type: params.type, message: params.message || '', defaultValue: params.defaultPrompt || '',
+    url: params.url, ts: Date.now(), handled: 'pending',
+  };
+  pushDialog(st, entry);
+  if (st.mode === 'record' || st.mode === 'accept' || st.mode === 'dismiss') {
+    answerDialog(tid, st, entry, dialogAccepts(st.mode, entry.type), st.promptText);
+    return;
+  }
+  // Unarmed or off: the page is blocked until someone answers.
+  clearTimeout(st.pendingTimer);
+  st.pending = {
+    type: entry.type, message: entry.message, defaultValue: entry.defaultValue, url: entry.url,
+    openedAt: entry.ts, autoDismissAt: entry.ts + dialogAutoDismissMs, entry,
+  };
+  st.pendingTimer = setTimeout(() => {
+    if (st.pending && st.pending.entry === entry) {
+      answerDialog(tid, st, entry, false, null, `auto-dismissed after ${Math.round(dialogAutoDismissMs / 1000)}s unanswered`);
+    }
+  }, dialogAutoDismissMs);
+  pushDialogToDaemon(tid, st.pending);
+  rejectDialogWaiters(tid, new Error(dialogBlockedMessage(tid, st.pending)));
+}
+
 function installDialogListeners() {
   if (dialogListenersInstalled) return;
   dialogListenersInstalled = true;
   chrome.debugger?.onEvent?.addListener((source, method, params) => {
-    if (method !== 'Page.javascriptDialogOpening') return;
     const tid = source?.tabId;
-    const st = dialogState.get(tid);
-    if (!st || st.via !== 'cdp' || st.mode === 'off') return;
-    const accept = dialogAccepts(st.mode, params.type);
-    const entry = {
-      type: params.type, message: params.message || '', defaultValue: params.defaultPrompt || '',
-      url: params.url, ts: Date.now(), handled: accept ? 'accepted' : 'dismissed',
-    };
-    const args = { accept };
-    if (accept && params.type === 'prompt') {
-      args.promptText = st.promptText ?? params.defaultPrompt ?? '';
-      entry.response = args.promptText;
+    if (method === 'Page.javascriptDialogOpening') {
+      onDialogOpening(tid, params || {});
+    } else if (method === 'Page.javascriptDialogClosed') {
+      // Answered in the browser by the human (or by us, already cleared).
+      const st = dialogState.get(tid);
+      if (st?.pending) {
+        st.pending.entry.handled = (params?.result ? 'accepted' : 'dismissed') + ' in the browser';
+        clearPending(tid, st);
+      }
     }
-    pushDialog(st, entry);
-    chrome.debugger.sendCommand({ tabId: tid }, 'Page.handleJavaScriptDialog', args, () => {
-      if (chrome.runtime.lastError) entry.handled = 'failed: ' + chrome.runtime.lastError.message;
-    });
   });
-  // A detached debugger (user cancelled the banner, cdp_detach) stops the cdp
-  // backend; the next handle_dialogs call with a mode re-arms.
   chrome.debugger?.onDetach?.addListener((source) => {
     const st = dialogState.get(source?.tabId);
-    if (st && st.via === 'cdp') { st.via = null; st.detached = true; }
+    if (st && st.via === 'cdp') {
+      clearPending(source.tabId, st);
+      st.via = null;
+      st.detached = true;
+    }
   });
   // Page backend: a navigation drops the MAIN-world wrapper; put it back.
   chrome.tabs.onUpdated.addListener((tabId, info) => {
@@ -2166,12 +2300,18 @@ function installDialogListeners() {
       applyDialogShim(tabId, st).catch(() => { /* page not scriptable yet */ });
     }
   });
-  chrome.tabs.onRemoved.addListener((tabId) => { dialogState.delete(tabId); });
+  chrome.tabs.onRemoved.addListener((tabId) => {
+    const st = dialogState.get(tabId);
+    if (st) clearPending(tabId, st);
+    dialogState.delete(tabId);
+    dialogWaiters.delete(tabId);
+  });
 }
 
 // Runs in the page's MAIN world (serialized by chrome.scripting, so it must
 // be self-contained). Applies `mode` (null = leave as is) and returns, then
-// clears, the dialogs logged since the last call.
+// clears, the dialogs logged since the last call. Never blocks: every mode
+// but off answers at once.
 function dialogShimMain(mode, promptText) {
   const KEY = Symbol.for('turboweb.dialogs');
   let st = window[KEY];
@@ -2182,10 +2322,11 @@ function dialogShimMain(mode, promptText) {
     };
     Object.defineProperty(window, KEY, { value: st, configurable: true });
   }
-  const accepts = (type) => st.mode === 'accept' || (st.mode === 'record' && type === 'alert');
+  const accepts = (type) => st.mode === 'accept' || (st.mode !== 'dismiss' && type === 'alert');
   const note = (type, message, defaultValue, response) => {
     const accepted = accepts(type);
     const entry = { type, message: String(message ?? ''), defaultValue: String(defaultValue ?? ''), url: location.href, ts: Date.now(), handled: accepted ? 'accepted' : 'dismissed' };
+    if (st.mode === 'unarmed') entry.deferred = true;
     if (response !== undefined) entry.response = response;
     st.log.push(entry);
     if (st.log.length > 200) st.log.shift();
@@ -2230,37 +2371,95 @@ async function applyDialogShim(tid, st, setMode = true) {
 }
 
 async function armDialogs(tid) {
-  installDialogListeners();
   if (chrome?.debugger) {
     try {
-      await ensureDebugger(tid);
-      await cdpSend(tid, 'Page.enable');
+      await Promise.race([
+        (async () => { await ensureDebugger(tid); await cdpSend(tid, 'Page.enable'); })(),
+        new Promise((_, r) => setTimeout(() => r(new Error('attach timed out')), DIALOG_ARM_TIMEOUT_MS)),
+      ]);
       return 'cdp';
-    } catch { /* DevTools open, policy, restricted page: use the page backend */ }
+    } catch { /* DevTools policy, restricted page: use the page backend */ }
   }
   return 'page';
 }
 
+// Start observing dialogs on a tab (idempotent). Failures are retried at
+// most every DIALOG_WATCH_RETRY_MS unless `force` (an explicit handle_dialogs).
+async function watchDialogs(tid, force = false) {
+  installDialogListeners();
+  const st = dialogTab(tid);
+  if (st.via) return st;
+  if (!force && Date.now() - st.watchTriedAt < DIALOG_WATCH_RETRY_MS) return st;
+  st.watchTriedAt = Date.now();
+  const via = await armDialogs(tid);
+  if (via === 'page') {
+    try { await applyDialogShim(tid, st, st.mode !== 'off'); }
+    catch { return st; } // not scriptable (browser page, PDF): try again later
+  }
+  st.via = via;
+  st.detached = false;
+  return st;
+}
+
 async function handleDialogs(params = {}) {
   const tid = await resolveTab(params.tabId);
-  const mode = params.mode;
-  let st = dialogState.get(tid);
-  if (mode !== undefined && mode !== null && mode !== '') {
-    if (!DIALOG_MODES.includes(mode)) throw new Error('mode must be one of ' + DIALOG_MODES.join(', '));
-    if (!st) { st = { mode: 'off', promptText: null, via: null, log: [] }; dialogState.set(tid, st); }
-    st.mode = mode;
-    st.promptText = typeof params.promptText === 'string' ? params.promptText : null;
-    if (mode !== 'off' && !st.via) { st.via = await armDialogs(tid); st.detached = false; }
-    if (st.via === 'page') await applyDialogShim(tid, st, true);
-  } else if (st && st.via === 'page') {
-    try { await applyDialogShim(tid, st, false); } catch { /* page not scriptable: return what we have */ }
+  const { mode, respond } = params;
+  if (mode && !DIALOG_MODES.includes(mode)) throw new Error('mode must be one of ' + DIALOG_MODES.join(', '));
+  if (respond && respond !== 'accept' && respond !== 'dismiss') throw new Error('respond must be accept or dismiss');
+  if (params.autoDismissMs !== undefined && params.autoDismissMs !== null) {
+    const ms = Number(params.autoDismissMs);
+    if (!Number.isFinite(ms)) throw new Error('autoDismissMs must be a number');
+    dialogAutoDismissMs = Math.min(DIALOG_AUTO_DISMISS_MAX_MS, Math.max(DIALOG_AUTO_DISMISS_MIN_MS, ms));
   }
-  const dialogs = st ? st.log.slice() : [];
-  if (params.clear && st) st.log.length = 0;
-  const out = { tabId: tid, mode: st?.mode || 'off', via: st?.via || null, dialogs };
-  if (st?.detached) out.note = 'The debugger was detached, so dialogs are no longer handled; call again with a mode to re-arm.';
+  const promptText = typeof params.promptText === 'string' ? params.promptText : null;
+  const st = await watchDialogs(tid, true);
+  if (mode) {
+    st.mode = mode;
+    st.promptText = promptText;
+  }
+
+  const out = { tabId: tid };
+  // A cdp dialog is still open: answer it now if the call says how.
+  if (st.pending) {
+    let accept = null;
+    if (respond) accept = respond === 'accept';
+    else if (mode && mode !== 'off') accept = dialogAccepts(mode, st.pending.type);
+    if (accept !== null) {
+      const entry = st.pending.entry;
+      await answerDialog(tid, st, entry, accept, promptText ?? st.promptText);
+      out.answered = { type: entry.type, message: entry.message, handled: entry.handled, ...(entry.response !== undefined ? { response: entry.response } : {}) };
+    }
+  } else if (respond) {
+    out.note = st.via === 'page'
+      ? 'No dialog is waiting: in this browser dialogs are answered as they open (entries marked deferred were cancelled because no handler was armed). Set a mode to choose how later ones are answered.'
+      : 'No dialog is open on this tab.';
+  }
+
+  if (st.via === 'page') {
+    try { await applyDialogShim(tid, st, !!mode); } catch { /* page not scriptable: return what we have */ }
+  }
+  const dialogs = st.log.slice();
+  if (params.clear) st.log.length = 0;
+  Object.assign(out, {
+    mode: st.mode, via: st.via, pending: publicPending(st.pending), dialogs,
+    autoDismissMs: dialogAutoDismissMs,
+  });
+  if (st.detached) out.note = 'The debugger was detached, so this tab\'s dialogs are no longer observed; call handle_dialogs again to re-attach.';
   if (params.clear) out.cleared = dialogs.length;
   return out;
+}
+
+// dispatch: every tab-scoped call goes through here. A tab blocked by an open
+// dialog is refused at once; otherwise dialog observation is started for the
+// tab (in the background, not delaying the call) and the call is raced against
+// a dialog opening while it runs.
+async function dispatch(action, params = {}) {
+  const tid = params.tabId;
+  if (tid == null || DIALOG_EXEMPT_ACTIONS.has(action)) return dispatchAction(action, params);
+  const st = dialogState.get(tid);
+  if (st?.pending) throw new Error(dialogBlockedMessage(tid, st.pending));
+  watchDialogs(tid).catch(() => { /* observation is best effort */ });
+  return raceDialog(tid, dispatchAction(action, params));
 }
 
 // --- wait_for (turboweb-ai5.5) -----------------------------------------------
@@ -2343,7 +2542,7 @@ async function waitFor(params = {}) {
  * @param {Object} params - Command parameters
  * @returns {any} Command result
  */
-async function dispatch(action, params) {
+async function dispatchAction(action, params) {
   switch (action) {
     // --- Background-handled commands ---
     case 'list_tabs': {

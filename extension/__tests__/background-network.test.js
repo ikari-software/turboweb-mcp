@@ -12,7 +12,7 @@ beforeAll(() => {
   globalThis.fetch = vi.fn();
   const filePath = path.resolve(__dirname, '../background.js');
   let code = fs.readFileSync(filePath, 'utf8');
-  code += '\nglobalThis.__bgNetAPI = { dispatch, FRAME_LOCAL_ACTIONS, dialogShimMain };';
+  code += '\nglobalThis.__bgNetAPI = { dispatch, FRAME_LOCAL_ACTIONS, dialogShimMain, dialogState, setWs: (w) => { ws = w; } };';
   new vm.Script(code, { filename: filePath }).runInThisContext();
   api = globalThis.__bgNetAPI;
 });
@@ -108,17 +108,20 @@ describe('wait_for loop', () => {
   });
 });
 
-describe('handle_dialogs via CDP', () => {
-  function cdpOk() {
-    chrome.debugger.sendCommand.mockImplementation((_t, _m, _p, cb) => { if (cb) cb({}); });
-  }
-  const opened = (tabId, params) => chrome.debugger.onEvent._fire({ tabId }, 'Page.javascriptDialogOpening', params);
-  const answers = () => chrome.debugger.sendCommand.mock.calls.filter(c => c[1] === 'Page.handleJavaScriptDialog');
+// --- handle_dialogs / turboweb-ntb ------------------------------------------
+// Each test uses its own tab id: dialog state is per tab and module-level.
 
+function cdpOk() {
+  chrome.debugger.sendCommand.mockImplementation((_t, _m, _p, cb) => { if (cb) cb({}); });
+}
+const opened = (tabId, params) => chrome.debugger.onEvent._fire({ tabId }, 'Page.javascriptDialogOpening', params);
+const answers = () => chrome.debugger.sendCommand.mock.calls.filter(c => c[1] === 'Page.handleJavaScriptDialog');
+
+describe('handle_dialogs: armed modes (cdp)', () => {
   it('record: logs, acknowledges alerts, cancels confirm and prompt', async () => {
     cdpOk();
     const r = await api.dispatch('handle_dialogs', { tabId: 21, mode: 'record' });
-    expect(r).toMatchObject({ tabId: 21, mode: 'record', via: 'cdp', dialogs: [] });
+    expect(r).toMatchObject({ tabId: 21, mode: 'record', via: 'cdp', dialogs: [], pending: null });
     expect(chrome.debugger.sendCommand.mock.calls.some(c => c[1] === 'Page.enable')).toBe(true);
 
     opened(21, { type: 'alert', message: 'Please choose a quantity', url: 'https://pcb/x' });
@@ -136,76 +139,199 @@ describe('handle_dialogs via CDP', () => {
     expect((await api.dispatch('handle_dialogs', { tabId: 21 })).dialogs).toEqual([]);
   });
 
-  it('accept answers prompts with promptText; off stops handling', async () => {
+  it('accept answers prompts with promptText', async () => {
     cdpOk();
     await api.dispatch('handle_dialogs', { tabId: 22, mode: 'accept', promptText: '42' });
     opened(22, { type: 'prompt', message: 'How many?', defaultPrompt: '1' });
     expect(answers().at(-1)[2]).toEqual({ accept: true, promptText: '42' });
-
-    await api.dispatch('handle_dialogs', { tabId: 22, mode: 'off' });
-    const before = answers().length;
-    opened(22, { type: 'alert', message: 'left for the human' });
-    expect(answers().length).toBe(before);
   });
 
-  it('ignores dialogs on tabs it was not asked to handle', async () => {
-    cdpOk();
-    opened(999, { type: 'alert', message: 'x' });
-    expect(answers()).toHaveLength(0);
-  });
-
-  it('rejects an unknown mode', async () => {
+  it('rejects an unknown mode or respond', async () => {
     await expect(api.dispatch('handle_dialogs', { tabId: 23, mode: 'maybe' })).rejects.toThrow(/mode must be/);
+    await expect(api.dispatch('handle_dialogs', { tabId: 23, respond: 'yes' })).rejects.toThrow(/respond must be/);
   });
 });
 
-describe('handle_dialogs via the page backend', () => {
-  it('falls back to the bundled MAIN-world function when the debugger cannot attach', async () => {
+describe('dialogs announce themselves without arming (cdp)', () => {
+  it('any tab-scoped call starts observation', async () => {
+    cdpOk();
+    contentReplies(() => ({ ok: true }));
+    await api.dispatch('query_elements', { tabId: 40, selector: 'a' });
+    await vi.waitFor(() => expect(api.dialogState.get(40)?.via).toBe('cdp'));
+    expect(chrome.debugger.sendCommand.mock.calls.some(c => c[0].tabId === 40 && c[1] === 'Page.enable')).toBe(true);
+  });
+
+  it('an unarmed dialog stays open, fails the call in flight and refuses the next one', async () => {
+    cdpOk();
+    const sent = [];
+    api.setWs({ send: (m) => sent.push(JSON.parse(m)) });
+    // The click never answers: the page is frozen by the dialog it opened.
+    chrome.tabs.sendMessage.mockImplementation((_id, msg, _opts, cb) => {
+      if (msg.action === 'ping') { if (cb) cb({ ok: true }); }
+    });
+    await api.dispatch('handle_dialogs', { tabId: 41 }); // read-only: arms observation only
+    const click = api.dispatch('click', { tabId: 41, selector: '#del' });
+    await new Promise(r => setTimeout(r, 10));
+    opened(41, { type: 'confirm', message: 'Delete this row?', url: 'https://app/rows' });
+
+    await expect(click).rejects.toThrow(/blocked by a native dialog: confirm\("Delete this row\?"\).*handle_dialogs/);
+    expect(answers()).toHaveLength(0); // nobody answered on the agent's behalf
+    await expect(api.dispatch('get_html', { tabId: 41 })).rejects.toThrow(/What to do: respond with handle_dialogs/);
+
+    // The daemon was told, so it can refuse before sending.
+    expect(sent.at(-1)).toMatchObject({ type: 'dialog', tabId: 41, open: true, dialog: { type: 'confirm', message: 'Delete this row?' } });
+
+    const state = await api.dispatch('handle_dialogs', { tabId: 41 });
+    expect(state).toMatchObject({ mode: 'unarmed', pending: { type: 'confirm', message: 'Delete this row?' } });
+    expect(state.dialogs.at(-1).handled).toBe('pending');
+    api.setWs(null);
+  });
+
+  it('respond answers an already-open dialog without arming a mode', async () => {
+    cdpOk();
+    const sent = [];
+    api.setWs({ send: (m) => sent.push(JSON.parse(m)) });
+    await api.dispatch('handle_dialogs', { tabId: 42 });
+    opened(42, { type: 'prompt', message: 'Quantity?', defaultPrompt: '1' });
+    const r = await api.dispatch('handle_dialogs', { tabId: 42, respond: 'accept', promptText: '5' });
+    expect(answers().at(-1)[2]).toEqual({ accept: true, promptText: '5' });
+    expect(r).toMatchObject({ mode: 'unarmed', pending: null, answered: { type: 'prompt', handled: 'accepted', response: '5' } });
+    expect(sent.at(-1)).toMatchObject({ type: 'dialog', tabId: 42, open: false });
+    contentReplies(() => ({ html: '<p>' }));
+    await expect(api.dispatch('get_html', { tabId: 42 })).resolves.toEqual({ html: '<p>' });
+    api.setWs(null);
+  });
+
+  it('setting a mode answers the open dialog by that mode; off leaves it open', async () => {
+    cdpOk();
+    await api.dispatch('handle_dialogs', { tabId: 43 });
+    opened(43, { type: 'confirm', message: 'Leave?' });
+    let r = await api.dispatch('handle_dialogs', { tabId: 43, mode: 'off' });
+    expect(r.pending).toMatchObject({ type: 'confirm' });
+    expect(answers()).toHaveLength(0);
+    r = await api.dispatch('handle_dialogs', { tabId: 43, mode: 'dismiss' });
+    expect(answers().at(-1)[2]).toEqual({ accept: false });
+    expect(r.pending).toBeNull();
+    // Armed now: the next dialog is answered as it opens.
+    opened(43, { type: 'confirm', message: 'Again?' });
+    expect(answers().at(-1)[2]).toEqual({ accept: false });
+  });
+
+  it('a dialog answered in the browser clears the block', async () => {
+    cdpOk();
+    await api.dispatch('handle_dialogs', { tabId: 44 });
+    opened(44, { type: 'alert', message: 'Saved' });
+    chrome.debugger.onEvent._fire({ tabId: 44 }, 'Page.javascriptDialogClosed', { result: true });
+    const r = await api.dispatch('handle_dialogs', { tabId: 44 });
+    expect(r.pending).toBeNull();
+    expect(r.dialogs.at(-1).handled).toBe('accepted in the browser');
+  });
+
+  it('respond with nothing open says so', async () => {
+    cdpOk();
+    const r = await api.dispatch('handle_dialogs', { tabId: 45, respond: 'dismiss' });
+    expect(r.note).toMatch(/No dialog is open/);
+  });
+
+  it('auto-dismisses an unanswered dialog after autoDismissMs', async () => {
+    cdpOk();
+    await api.dispatch('handle_dialogs', { tabId: 46, autoDismissMs: 5000 });
+    vi.useFakeTimers();
+    try {
+      opened(46, { type: 'confirm', message: 'Stuck?' });
+      expect(api.dialogState.get(46).pending.autoDismissAt - api.dialogState.get(46).pending.openedAt).toBe(5000);
+      vi.advanceTimersByTime(5001);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(answers().at(-1)[2]).toEqual({ accept: false });
+    const st = api.dialogState.get(46);
+    expect(st.pending).toBeNull();
+    expect(st.log.at(-1).handled).toMatch(/auto-dismissed after 5s/);
+    await api.dispatch('handle_dialogs', { tabId: 46, autoDismissMs: 180000 }); // restore default
+  });
+
+  it('autoDismissMs is clamped to at least 5s', async () => {
+    cdpOk();
+    const r = await api.dispatch('handle_dialogs', { tabId: 47, autoDismissMs: 1 });
+    expect(r.autoDismissMs).toBe(5000);
+    await api.dispatch('handle_dialogs', { tabId: 47, autoDismissMs: 180000 });
+  });
+
+  it('tab management stays usable while a tab is blocked', async () => {
+    cdpOk();
+    await api.dispatch('handle_dialogs', { tabId: 48 });
+    opened(48, { type: 'alert', message: 'x' });
+    chrome.tabs.query.mockResolvedValue([]);
+    await expect(api.dispatch('list_tabs', {})).resolves.toEqual([]);
+    await api.dispatch('handle_dialogs', { tabId: 48, respond: 'dismiss' });
+  });
+});
+
+describe('dialogs via the page backend (no debugger)', () => {
+  it('installs the bundled shim passively in unarmed mode', async () => {
     chrome.debugger.attach.mockRejectedValue(new Error('Cannot attach to this target'));
-    chrome.scripting.executeScript.mockResolvedValue([
-      { frameId: 0, result: { mode: 'record', log: [] } },
-    ]);
-    const r = await api.dispatch('handle_dialogs', { tabId: 31, mode: 'record' });
-    expect(r.via).toBe('page');
+    chrome.scripting.executeScript.mockResolvedValue([{ frameId: 0, result: { mode: 'unarmed', log: [] } }]);
+    contentReplies(() => ({ ok: true }));
+    await api.dispatch('query_elements', { tabId: 50, selector: 'a' });
+    await vi.waitFor(() => expect(api.dialogState.get(50)?.via).toBe('page'));
     const call = chrome.scripting.executeScript.mock.calls[0][0];
     expect(call.world).toBe('MAIN');
     expect(call.func).toBe(api.dialogShimMain);
-    expect(call.args).toEqual(['record', null]);
-    expect(call.target).toEqual({ tabId: 31, allFrames: true });
+    expect(call.args).toEqual(['unarmed', null]);
+    expect(call.target).toEqual({ tabId: 50, allFrames: true });
+  });
 
-    // Reading drains the frames' logs into the background log.
+  it('a newly armed handler reads deferred dialogs from the shim log', async () => {
+    chrome.debugger.attach.mockRejectedValue(new Error('Cannot attach to this target'));
+    chrome.scripting.executeScript.mockResolvedValue([{ frameId: 0, result: { mode: 'unarmed', log: [] } }]);
+    await api.dispatch('handle_dialogs', { tabId: 51 });
     chrome.scripting.executeScript.mockResolvedValue([
-      { frameId: 0, result: { mode: 'record', log: [{ type: 'alert', message: 'top' }] } },
-      { frameId: 4, result: { mode: 'record', log: [{ type: 'confirm', message: 'framed' }] } },
+      { frameId: 0, result: { mode: 'record', log: [{ type: 'confirm', message: 'Sure?', handled: 'dismissed', deferred: true }] } },
+      { frameId: 4, result: { mode: 'record', log: [{ type: 'alert', message: 'framed', handled: 'accepted' }] } },
     ]);
-    const log = await api.dispatch('handle_dialogs', { tabId: 31 });
-    expect(chrome.scripting.executeScript.mock.calls.at(-1)[0].args).toEqual([null, null]);
-    expect(log.dialogs).toEqual([{ type: 'alert', message: 'top' }, { type: 'confirm', message: 'framed', frameId: 4 }]);
+    const r = await api.dispatch('handle_dialogs', { tabId: 51, mode: 'accept' });
+    expect(chrome.scripting.executeScript.mock.calls.at(-1)[0].args).toEqual(['accept', null]);
+    expect(r).toMatchObject({ via: 'page', mode: 'accept', pending: null });
+    expect(r.dialogs).toEqual([
+      { type: 'confirm', message: 'Sure?', handled: 'dismissed', deferred: true },
+      { type: 'alert', message: 'framed', handled: 'accepted', frameId: 4 },
+    ]);
+    const resp = await api.dispatch('handle_dialogs', { tabId: 51, respond: 'accept' });
+    expect(resp.note).toMatch(/answered as they open/);
   });
 
   it('re-applies the mode after a navigation', async () => {
     chrome.debugger.attach.mockRejectedValue(new Error('no'));
     chrome.scripting.executeScript.mockResolvedValue([{ frameId: 0, result: { mode: 'dismiss', log: [] } }]);
-    await api.dispatch('handle_dialogs', { tabId: 32, mode: 'dismiss' });
+    await api.dispatch('handle_dialogs', { tabId: 52, mode: 'dismiss' });
     chrome.scripting.executeScript.mockClear();
-    chrome.tabs.onUpdated._fire(32, { status: 'complete' });
+    chrome.tabs.onUpdated._fire(52, { status: 'complete' });
     expect(chrome.scripting.executeScript).toHaveBeenCalledTimes(1);
     expect(chrome.scripting.executeScript.mock.calls[0][0].args).toEqual(['dismiss', null]);
   });
 });
 
 describe('dialogShimMain (runs in the page MAIN world)', () => {
-  it('wraps, logs, answers per mode, and restores on off', () => {
-    const native = { alert: window.alert, confirm: window.confirm, prompt: window.prompt };
-    api.dialogShimMain('record', null);
+  it('unarmed: logs and answers at once (deferred), never blocks', () => {
+    api.dialogShimMain('unarmed', null);
     expect(window.alert('hi')).toBeUndefined();
     expect(window.confirm('sure?')).toBe(false);
     expect(window.prompt('name?', 'd')).toBeNull();
-    let r = api.dialogShimMain(null);
-    expect(r.mode).toBe('record');
-    expect(r.log.map(e => [e.type, e.message, e.handled])).toEqual([
-      ['alert', 'hi', 'accepted'], ['confirm', 'sure?', 'dismissed'], ['prompt', 'name?', 'dismissed'],
+    const r = api.dialogShimMain(null);
+    expect(r.mode).toBe('unarmed');
+    expect(r.log.map(e => [e.type, e.handled, e.deferred])).toEqual([
+      ['alert', 'accepted', true], ['confirm', 'dismissed', true], ['prompt', 'dismissed', true],
     ]);
+    api.dialogShimMain('off', null);
+  });
+
+  it('wraps, logs, answers per mode, and restores on off', () => {
+    const native = { alert: window.alert, confirm: window.confirm, prompt: window.prompt };
+    api.dialogShimMain('record', null);
+    expect(window.confirm('sure?')).toBe(false);
+    let r = api.dialogShimMain(null);
+    expect(r.log.map(e => [e.type, e.message, e.handled, e.deferred])).toEqual([['confirm', 'sure?', 'dismissed', undefined]]);
     expect(api.dialogShimMain(null).log).toEqual([]); // drained
 
     api.dialogShimMain('accept', 'yes');

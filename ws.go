@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -586,6 +587,7 @@ func handleWSConnection(w http.ResponseWriter, r *http.Request) {
 		delete(browsers, conn)
 		remaining := len(browsers)
 		browsersMu.Unlock()
+		forgetDialogs(bc)
 		conn.Close()
 		logger.Printf("Extension disconnected (%d browser(s) remaining)", remaining)
 	}()
@@ -646,6 +648,12 @@ func handleWSConnection(w http.ResponseWriter, r *http.Request) {
 			writeMu.Lock()
 			_ = conn.WriteMessage(websocket.TextMessage, pong)
 			writeMu.Unlock()
+			continue
+		}
+
+		// A native dialog opened or closed on one of this browser's tabs
+		// (turboweb-ntb); sendTo refuses calls to a blocked tab.
+		if bytes.Contains(message, []byte(`"type":"dialog"`)) && handleDialogPush(bc, message) {
 			continue
 		}
 
@@ -828,6 +836,10 @@ func connectionStatusJSON(caller map[string]any) json.RawMessage {
 
 // sendTo sends a command to a specific browser and waits for the response.
 func sendTo(bc *BrowserConnection, action string, params map[string]any, timeoutMs int) (json.RawMessage, error) {
+	// A tab frozen by a native dialog would only time out: say why instead.
+	if err := dialogBlocked(bc, action, params); err != nil {
+		return nil, err
+	}
 	id := strconv.FormatInt(nextID.Add(1), 10)
 	resultCh := make(chan json.RawMessage, 1)
 	errCh := make(chan error, 1)
