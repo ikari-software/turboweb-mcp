@@ -818,7 +818,7 @@ async function explainError(e, params, action) {
   }
   if (tab.discarded) {
     return hint('this tab is unloaded (the browser discarded it, or has not loaded it since startup), so there is no page to act on. ' +
-      'Call wake_tab with this tabId, then retry the same call. wake_tab does not bring the tab forward.');
+      'Call wake_tab with this tabId, then retry the same call. wake_tab does not bring the tab forward unless you pass bringToFront:true.');
   }
   if (UNSCRIPTABLE_URL.test(tab.url || '')) {
     return hint(`this tab shows ${tab.url}, a browser-internal page that no extension can read or drive. ` +
@@ -995,10 +995,17 @@ async function tabGroupsById() {
 // unload idle tabs, and tabs restored at startup are not loaded until first
 // shown; either way the tab has no document, so every page command fails on
 // it. Reloading loads it in place: focus and window order are left alone.
-async function wakeTab(tabId, timeoutMs) {
+// With bringToFront it also activates the tab and focuses its window (the user
+// sees it change); showing a tab also starts loading it, so do that first.
+async function wakeTab(tabId, timeoutMs, bringToFront = false) {
   const deadline = Date.now() + (timeoutMs || WAKE_TAB_TIMEOUT_MS);
   let tab = await chrome.tabs.get(tabId);
   const wasDiscarded = !!tab.discarded;
+  if (bringToFront) {
+    await chrome.tabs.update(tabId, { active: true });
+    if (tab.windowId != null) await chrome.windows.update(tab.windowId, { focused: true });
+    tab = await chrome.tabs.get(tabId);
+  }
   if (wasDiscarded) {
     await chrome.tabs.reload(tabId);
     const nudgeAt = Date.now() + WAKE_TAB_NUDGE_MS;
@@ -1019,6 +1026,7 @@ async function wakeTab(tabId, timeoutMs) {
     tab = await chrome.tabs.get(tabId);
   }
   const info = { ...tabInfo(tab), wasDiscarded, loaded: !tab.discarded && tab.status === 'complete' };
+  if (bringToFront) info.broughtToFront = true;
   // Loaded is not the same as scriptable: browser pages, the add-on store and
   // PDF viewers load fine but refuse content scripts.
   info.interactive = false;
@@ -2150,7 +2158,7 @@ async function dispatch(action, params) {
       return await ungroupTabs(params);
 
     case 'wake_tab':
-      return await wakeTab(params.tabId, params.timeoutMs);
+      return await wakeTab(params.tabId, params.timeoutMs, !!params.bringToFront);
 
     case 'navigate': {
       const tid = await resolveTab(params.tabId);

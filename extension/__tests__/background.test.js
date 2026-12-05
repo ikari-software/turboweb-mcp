@@ -1170,6 +1170,15 @@ describe('dispatch', () => {
     expect(result).toMatchObject({ id: 4, wasDiscarded: true, loaded: true, interactive: true });
   });
 
+  it('wake_tab — bringToFront activates the tab and focuses its window (turboweb-ai5.14)', async () => {
+    chrome.tabs.get.mockReset().mockResolvedValue({ id: 4, index: 0, windowId: 9, status: 'complete' });
+    chrome.tabs.sendMessage.mockResolvedValue({ pong: true });
+    const result = await api.dispatch('wake_tab', { tabId: 4, bringToFront: true });
+    expect(chrome.tabs.update).toHaveBeenCalledWith(4, { active: true });
+    expect(chrome.windows.update).toHaveBeenCalledWith(9, { focused: true });
+    expect(result).toMatchObject({ broughtToFront: true, loaded: true, interactive: true });
+  });
+
   it('wake_tab — leaves a loaded tab alone', async () => {
     chrome.tabs.get.mockReset().mockResolvedValue({ id: 4, index: 0, windowId: 1, status: 'complete' });
     chrome.tabs.reload.mockReset();
