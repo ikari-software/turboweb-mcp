@@ -3582,6 +3582,124 @@
     return { count: requests.length, failed: results.filter(r => r && r.error).length, results };
   }
 
+  // --- wait_for condition check (turboweb-ai5.5) -------------------------------
+  // One instantaneous evaluation of the wait_for conditions on this document.
+  // The background owns the poll loop (it survives navigations, which tear
+  // this script down) and calls this every pollMs. Permanent errors (a bad
+  // selector or regex) come back as `invalid` so the loop can stop at once.
+  const WAIT_READY_ORDER = { loading: 0, interactive: 1, complete: 2 };
+  let waitNetObserver = null;
+  let waitNetLastEnd = 0;
+
+  // "/pat/flags" or a bare pattern → RegExp. Throws on a bad pattern.
+  function parseWaitRegex(s) {
+    const m = /^\/(.*)\/([dgimsuvy]*)$/s.exec(s);
+    return m ? new RegExp(m[1], m[2]) : new RegExp(s);
+  }
+
+  function waitShown(el) {
+    if (typeof el.checkVisibility === 'function') {
+      return el.checkVisibility({ checkVisibilityCSS: true });
+    }
+    const r = el.getBoundingClientRect();
+    if (r.width === 0 && r.height === 0) return false;
+    const cs = getComputedStyle(el);
+    return cs.display !== 'none' && cs.visibility !== 'hidden';
+  }
+
+  // Epoch ms when the last resource (fetch, XHR, image, script…) finished
+  // loading. Resource Timing only reports finished requests, so a request
+  // still in flight is invisible here; pair networkIdleMs with a selector or
+  // text condition for the result you expect.
+  function waitLastNetworkEpoch() {
+    if (!waitNetObserver && typeof PerformanceObserver === 'function') {
+      try {
+        waitNetObserver = new PerformanceObserver((list) => {
+          for (const e of list.getEntries()) waitNetLastEnd = Math.max(waitNetLastEnd, e.responseEnd || 0);
+        });
+        // buffered:true replays entries the page's full timing buffer dropped.
+        waitNetObserver.observe({ type: 'resource', buffered: true });
+      } catch { waitNetObserver = null; }
+    }
+    let last = waitNetLastEnd;
+    for (const e of performance.getEntriesByType('resource')) last = Math.max(last, e.responseEnd || 0);
+    const nav = performance.getEntriesByType('navigation')[0];
+    if (nav) last = Math.max(last, nav.loadEventEnd || nav.responseEnd || 0);
+    return (performance.timeOrigin || 0) + last;
+  }
+
+  function waitCheck({ selector, state, text, textRegex, readyState, networkIdleMs, since, frame } = {}) {
+    let root;
+    try { ({ root } = frameCtx(frame)); }
+    catch (e) { return { met: false, pending: e.message }; }
+
+    let re = null;
+    if (textRegex) {
+      try { re = parseWaitRegex(textRegex); }
+      catch (e) { return { invalid: 'textRegex: ' + e.message }; }
+    }
+    const hasText = re || (text !== undefined && text !== null && text !== '');
+    const textOf = (el) => (el.innerText ?? el.textContent ?? '');
+    const textMatches = (s) => (re ? re.test(s) : s.includes(text));
+
+    const out = { met: true };
+
+    if (selector) {
+      let candidates;
+      try { candidates = Array.from(root.querySelectorAll(selector)); }
+      catch (e) { return { invalid: 'selector: ' + e.message }; }
+      if (hasText) candidates = candidates.filter(el => textMatches(textOf(el)));
+      const want = state || 'visible';
+      const shown = candidates.filter(waitShown);
+      let met;
+      switch (want) {
+        case 'attached': met = candidates.length > 0; break;
+        case 'detached': met = candidates.length === 0; break;
+        case 'visible': met = shown.length > 0; break;
+        case 'hidden': met = shown.length === 0; break;
+        default: return { invalid: 'state must be attached, detached, visible or hidden' };
+      }
+      out.selector = { state: want, count: candidates.length, visible: shown.length, met };
+      const el = shown[0] || candidates[0];
+      if (el && met && want !== 'detached' && want !== 'hidden') {
+        const r = el.getBoundingClientRect();
+        const off = (_injectedFrame && _injectedFrame.offset) || { x: 0, y: 0 };
+        out.element = {
+          tag: el.tagName.toLowerCase(), selector: sel(el),
+          text: textOf(el).replace(/\s+/g, ' ').trim().substring(0, 200),
+          x: Math.round(r.x + off.x), y: Math.round(r.y + off.y), w: Math.round(r.width), h: Math.round(r.height),
+        };
+      }
+      out.met = out.met && met;
+    } else if (hasText) {
+      const body = root.body || root.documentElement;
+      const met = !!body && textMatches(textOf(body));
+      out.text = { met };
+      out.met = out.met && met;
+    }
+
+    if (readyState) {
+      if (!(readyState in WAIT_READY_ORDER)) return { invalid: 'readyState must be loading, interactive or complete' };
+      const current = root.readyState;
+      const met = WAIT_READY_ORDER[current] >= WAIT_READY_ORDER[readyState];
+      out.readyState = { current, met };
+      out.met = out.met && met;
+    }
+
+    if (networkIdleMs !== undefined && networkIdleMs !== null) {
+      // Idle time counts from the later of the last finished request and the
+      // start of the wait, so a request the agent just triggered (and which
+      // has not finished yet) cannot be skipped by an idle period before it.
+      const now = (performance.timeOrigin || 0) + performance.now();
+      const from = Math.max(waitLastNetworkEpoch(), Number(since) || 0);
+      const idleFor = Math.max(0, Math.round(now - from));
+      const met = idleFor >= networkIdleMs;
+      out.network = { idleForMs: idleFor, met };
+      out.met = out.met && met;
+    }
+    return out;
+  }
+
   // --- Cross-origin frame probe ack ---
   // When our parent frame's content script posts a nonce into us (during
   // selector→frameId resolution), ack to the background, which reads our
@@ -3686,6 +3804,7 @@
       dom_mutations_since: (p) => domMutationsSince(p),
       screenshot_diff_meta: (p) => screenshotDiffMeta(p),
       page_fetch: (p) => pageFetch(p),
+      wait_check: (p) => waitCheck(p),
     };
 
     const handler = handlers[msg.action];

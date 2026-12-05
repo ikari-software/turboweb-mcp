@@ -1077,7 +1077,7 @@ async function ensureContentScript(tabId) {
 const FRAME_LOCAL_ACTIONS = new Set([
   'extract_text', 'find_text', 'inspect', 'get_interactive_map', 'query_elements',
   'click', 'type_text', 'fill_input', 'scroll', 'scroll_into_view', 'get_html', 'get_page_structure',
-  'page_fetch',
+  'page_fetch', 'wait_check',
 ]);
 
 // Actions that legitimately receive a `frame` param but resolve it themselves in
@@ -1929,6 +1929,76 @@ async function adaptScript(tabId, code, persist = false) {
   return results[0]?.result || { error: 'No result' };
 }
 
+// --- wait_for (turboweb-ai5.5) -----------------------------------------------
+// Polls until every given condition holds at once, or the timeout passes.
+// The loop lives here, not in the content script, because a navigation tears
+// the content script down mid-wait; each poll re-reaches whatever document is
+// current. A failed poll (page navigating, frame not loaded yet) counts as
+// "not met"; only a bad selector/regex (`invalid`) stops the wait early.
+const WAIT_FOR_DEFAULT_TIMEOUT_MS = 10000;
+const WAIT_FOR_MAX_TIMEOUT_MS = 120000;
+const WAIT_FOR_DEFAULT_POLL_MS = 250;
+
+function parseWaitRegexBg(s) {
+  const m = /^\/(.*)\/([dgimsuvy]*)$/s.exec(s);
+  return m ? new RegExp(m[1], m[2]) : new RegExp(s);
+}
+
+async function waitFor(params = {}) {
+  const tid = await resolveTab(params.tabId);
+  const clamp = (v, lo, hi, d) => Math.min(hi, Math.max(lo, Number.isFinite(Number(v)) && v !== null ? Number(v) : d));
+  const timeoutMs = clamp(params.timeoutMs, 0, WAIT_FOR_MAX_TIMEOUT_MS, WAIT_FOR_DEFAULT_TIMEOUT_MS);
+  const pollMs = clamp(params.pollMs, 50, 5000, WAIT_FOR_DEFAULT_POLL_MS);
+  let urlRe = null;
+  if (params.urlRegex) {
+    try { urlRe = parseWaitRegexBg(params.urlRegex); }
+    catch (e) { throw new Error('urlRegex: ' + e.message); }
+  }
+  const check = {};
+  for (const k of ['selector', 'state', 'text', 'textRegex', 'readyState', 'networkIdleMs', 'frame']) {
+    if (params[k] !== undefined && params[k] !== null && params[k] !== '') check[k] = params[k];
+  }
+  const needsContent = Object.keys(check).some(k => k !== 'frame' && k !== 'state');
+  if (!urlRe && !needsContent) {
+    throw new Error('wait_for needs at least one condition: selector, text, textRegex, urlRegex, readyState or networkIdleMs');
+  }
+  const start = Date.now();
+  check.since = start;
+  let polls = 0;
+  for (;;) {
+    polls++;
+    let met = true;
+    const status = {};
+    try {
+      const tab = await chrome.tabs.get(tid);
+      status.url = tab.url;
+      if (urlRe) {
+        status.urlMatched = urlRe.test(tab.url || '');
+        met = met && status.urlMatched;
+      }
+    } catch (e) {
+      throw new Error('tab ' + tid + ' is gone: ' + e.message);
+    }
+    if (needsContent && met) {
+      try {
+        const c = await toContent(tid, 'wait_check', check);
+        if (c && c.invalid) throw Object.assign(new Error(c.invalid), { invalid: true });
+        const { met: cMet, ...rest } = c || {};
+        Object.assign(status, rest);
+        met = met && !!cMet;
+      } catch (e) {
+        if (e.invalid) throw e;
+        status.pending = e.message;
+        met = false;
+      }
+    }
+    const elapsedMs = Date.now() - start;
+    if (met) return { met: true, elapsedMs, polls, ...status };
+    if (elapsedMs >= timeoutMs) return { met: false, timedOut: true, elapsedMs, polls, ...status };
+    await sleepMs(Math.min(pollMs, Math.max(0, timeoutMs - elapsedMs)));
+  }
+}
+
 /**
  * Main command dispatcher. Routes incoming WS actions to the appropriate handler:
  * - Background-handled: list_tabs, navigate, screenshot, execute_js, adapt_script, turbo_snapshot
@@ -2200,6 +2270,9 @@ async function dispatch(action, params) {
       for (const k of keys) if (params[k] !== undefined) fwd[k] = params[k];
       return await toContent(params.tabId, 'page_fetch', fwd);
     }
+
+    case 'wait_for':
+      return await waitFor(params);
 
     case 'inject_script':
       return await toContent(params.tabId, 'inject_script', { code: params.code });
