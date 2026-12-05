@@ -2204,6 +2204,7 @@ async function dispatch(action, params) {
     case 'fill_input':
       return await toContent(params.tabId, 'fill_input', {
         selector: params.selector, value: params.value, frame: params.frame, ...targetingParams(params),
+        optionText: params.optionText, optionRegex: params.optionRegex, blur: params.blur,
       });
 
     case 'inject_script':

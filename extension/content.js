@@ -1233,14 +1233,65 @@
     return out;
   }
 
+  // Pick a <select> option (turboweb-ai5.11). optionRegex tests the option's
+  // visible text; optionText matches it exactly (case- and space-insensitive),
+  // then as a substring; a plain value matches option.value first and falls
+  // back to the visible text, since agents usually know the label ("China"),
+  // not the opaque value ("CN" or "37").
+  function pickOption(el, { value, optionText, optionRegex }) {
+    const opts = Array.from(el.options);
+    const textOf = (o) => normWS(o.text).toLowerCase();
+    let idx = -1, matchedBy = null;
+    if (optionRegex !== undefined && optionRegex !== null && optionRegex !== '') {
+      const re = compileTextRegex(optionRegex);
+      idx = opts.findIndex((o) => re.test(normWS(o.text)));
+      matchedBy = 'optionRegex';
+    } else if (optionText !== undefined && optionText !== null && optionText !== '') {
+      const want = normWS(optionText).toLowerCase();
+      idx = opts.findIndex((o) => textOf(o) === want);
+      if (idx < 0) idx = opts.findIndex((o) => textOf(o).includes(want));
+      matchedBy = 'optionText';
+    } else if (value !== undefined && value !== null) {
+      const v = String(value);
+      idx = opts.findIndex((o) => o.value === v);
+      matchedBy = 'value';
+      if (idx < 0) {
+        const want = normWS(v).toLowerCase();
+        idx = opts.findIndex((o) => textOf(o) === want);
+        matchedBy = 'text';
+      }
+    } else {
+      throw new Error('fill_input on a <select> needs value, optionText or optionRegex');
+    }
+    if (idx < 0) {
+      const list = opts.slice(0, 30).map((o) => `${JSON.stringify(o.value)}=${JSON.stringify(normWS(o.text))}`).join(', ');
+      const asked = matchedBy === 'optionRegex' ? `optionRegex ${JSON.stringify(String(optionRegex))}`
+        : matchedBy === 'optionText' ? `optionText ${JSON.stringify(optionText)}`
+          : `value ${JSON.stringify(String(value))}`;
+      throw new Error(`fill_input: no option matches ${asked}. Options (value=text): ${list}` +
+        (opts.length > 30 ? ` … and ${opts.length - 30} more` : ''));
+    }
+    return { idx, option: opts[idx], matchedBy };
+  }
+
+  // Leave the field the way a person tabbing out would: blur + focusout.
+  // Validation on many sites (Angular touched state, Mouser/RS quantity
+  // boxes) runs only then.
+  function blurField(el) {
+    const doc = el.ownerDocument || document;
+    if (doc.activeElement === el) { el.blur(); return; }
+    el.dispatchEvent(new FocusEvent('blur', { bubbles: false }));
+    el.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+  }
+
   // --- Fill input (React-compatible form fill) ---
   // Resolves the visible element when a selector matches multiple (Fix 1),
   // uses the native prototype value setter so React's change-tracker sees a
-  // delta, dispatches input+change events, and verifies the value stuck.
-  // Works for <input>, <textarea>, and <select>. Use type_text for
-  // contenteditable hosts (CKEditor, Quill, etc.).
+  // delta, dispatches input+change events (+ blur on request), and verifies
+  // the value stuck. Works for <input>, <textarea>, and <select>. Use
+  // type_text for contenteditable hosts (CKEditor, Quill, etc.).
   function fillInput(params) {
-    const { value, frame } = params;
+    const { value, frame, optionText, optionRegex, blur = false } = params;
     const ctx = frameCtx(frame);
     // Without a selector, text/within pick a field by its label or row:
     // e.g. {within:{selector:'tr', text:'200-SSQ12501SD'}} → that row's input.
@@ -1254,14 +1305,32 @@
         `Use type_text for contenteditable, or click for buttons.`
       );
     }
+    if (tag !== 'SELECT' && (optionText || optionRegex)) {
+      throw new Error(`fill_input: optionText/optionRegex apply to <select> only; this is <${tag.toLowerCase()}>. Pass value.`);
+    }
+    if (tag !== 'SELECT' && (value === undefined || value === null)) {
+      throw new Error('fill_input: value is required');
+    }
 
     el.focus();
 
     if (tag === 'SELECT') {
-      el.value = value;
+      const { idx, option, matchedBy } = pickOption(el, { value, optionText, optionRegex });
+      const before = el.selectedIndex;
+      // selectedIndex, not .value: several options can share one value.
+      el.selectedIndex = idx;
+      // A real pick fires input, then change — listeners exist on both.
+      el.dispatchEvent(new Event('input', { bubbles: true }));
       el.dispatchEvent(new Event('change', { bubbles: true }));
-      const stuck = el.value === value;
-      const out = { filled: stuck, selector: sel(el), id: el.id || null, value: el.value };
+      if (blur) blurField(el);
+      const stuck = el.selectedIndex === idx;
+      const out = {
+        filled: stuck, selector: sel(el), id: el.id || null,
+        value: el.value, selectedText: normWS(option.text), matchedBy,
+      };
+      if (before === idx) out.unchanged = true;
+      if (option.disabled) out.hint = 'The chosen option is disabled; the site may ignore it.';
+      if (!stuck) out.hint = `Selection did not stick — a script reset it to "${normWS(el.options[el.selectedIndex]?.text)}".`;
       const note = targetNote(res, 'filled');
       if (note) out.note = note;
       return out;
@@ -1274,6 +1343,7 @@
     nativeSetter.call(el, value);
     dispatchInput(el, 'insertReplacementText', value);
     el.dispatchEvent(new Event('change', { bubbles: true }));
+    if (blur) blurField(el);
 
     const stuck = el.value === value;
     const out = { filled: stuck, selector: sel(el), id: el.id || null, value: el.value };

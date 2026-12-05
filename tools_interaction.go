@@ -219,7 +219,11 @@ func registerInteractionTools(s *server.MCPServer) {
 					"use type_text or execute_js with the editor's own API.\n\n"+
 					"Without a selector, text/textRegex pick the field by its label, placeholder or "+
 					"aria-label, and within picks it by the row or card it sits in: "+
-					"{within:{selector:\"tr\", text:\"200-SSQ12501SD\"}} fills the input in that row.",
+					"{within:{selector:\"tr\", text:\"200-SSQ12501SD\"}} fills the input in that row.\n\n"+
+					"<select>: value matches an option's value, then its visible text. optionText "+
+					"(exact, then substring, case-insensitive) or optionRegex pick by visible text "+
+					"instead. Fires input+change; returns selectedText, and the option list when "+
+					"nothing matches. blur:true also leaves the field, for sites that validate on blur.",
 			),
 			mcp.WithString("selector", mcp.Description(
 				"CSS selector for the field. Prefer ID selectors (#field-id) when available. "+
@@ -227,7 +231,10 @@ func registerInteractionTools(s *server.MCPServer) {
 					"with multiple form variants — the tool picks the visible one automatically. "+
 					"Optional when text/textRegex/within is given.",
 			)),
-			mcp.WithString("value", mcp.Required(), mcp.Description("Value to set in the field.")),
+			mcp.WithString("value", mcp.Description("Value to set in the field. Required unless optionText/optionRegex picks a <select> option.")),
+			mcp.WithString("optionText", mcp.Description("<select> only: choose the option whose visible text is this (case-insensitive; exact match first, then substring), e.g. \"China\".")),
+			mcp.WithString("optionRegex", mcp.Description("<select> only: choose the first option whose visible text matches this regex (source or /source/flags), e.g. \"/chiny|china/i\".")),
+			mcp.WithBoolean("blur", mcp.Description("After filling, blur the field (fires blur and focusout) like tabbing out (default false). Use when the site validates or recalculates on blur.")),
 			tabIDParam(),
 			frameOpt(),
 		)),

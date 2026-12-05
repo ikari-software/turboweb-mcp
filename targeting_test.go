@@ -70,3 +70,19 @@ func TestRejectTextPseudoInWithin(t *testing.T) {
 		t.Fatal("valid within was refused")
 	}
 }
+
+// fill_input can pick a <select> option by text, so value is no longer
+// required, and blur is declared (turboweb-ai5.11).
+func TestFillInputSelectParams(t *testing.T) {
+	s := server.NewMCPServer("test", "1.0.0", server.WithToolCapabilities(false))
+	registerAllTools(s)
+	st := s.GetTool("fill_input")
+	for _, p := range []string{"optionText", "optionRegex", "blur", "value"} {
+		if _, ok := st.Tool.InputSchema.Properties[p]; !ok {
+			t.Errorf("fill_input: missing param %q", p)
+		}
+	}
+	if slices.Contains(st.Tool.InputSchema.Required, "value") {
+		t.Error("fill_input: value should be optional when optionText/optionRegex is given")
+	}
+}
