@@ -314,18 +314,87 @@
     return { navigated: true, frame, url, method: 'src' };
   }
 
-  // --- Extract visible text with positions (DOM-based OCR) ---
-  // Now supports: selector scope, region filter {rx,ry,rw,rh}, and max results
-  function extractText({ selector, region, max = 500, frame } = {}) {
-    const { root: fdoc, off, framePath } = frameCtx(frame);
+  // --- Text helpers shared by extract_text / find_text ---
+  // Elements whose text is never page copy (code, styles, inert templates).
+  const NON_TEXT_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE']);
+
+  function isStyleHidden(el) {
+    const st = gcs(el);
+    return st.display === 'none' || st.visibility === 'hidden';
+  }
+
+  // The plain text of a subtree. Visible text comes from innerText, which
+  // keeps the rendered line breaks. includeHidden walks every text node
+  // instead (collapsed tabs, closed accordions), one line per text node,
+  // since textContent would run block boundaries together.
+  function scopeText(root, includeHidden) {
+    if (!includeHidden) return root.innerText ?? root.textContent ?? '';
+    const doc = root.ownerDocument || document;
+    const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        const el = node.parentElement;
+        if (!el || NON_TEXT_TAGS.has(el.tagName)) return NodeFilter.FILTER_REJECT;
+        return node.textContent.trim() ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
+      },
+    });
+    const lines = [];
+    while (walker.nextNode()) lines.push(walker.currentNode.textContent.replace(/\s+/g, ' ').trim());
+    return lines.join('\n');
+  }
+
+  // Tidy innerText for an agent: unify line endings, drop trailing spaces,
+  // and squeeze runs of blank lines to one. Cheaper tokens, same content.
+  function normalizeText(t) {
+    return String(t).replace(/\r\n?/g, '\n').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+  }
+
+  // A global RegExp for the query: the query itself when regex=true,
+  // otherwise the query escaped as a literal. Built from data, never run as code.
+  function textMatcher(query, { regex = false, caseSensitive = false } = {}) {
+    const flags = caseSensitive ? 'g' : 'gi';
+    if (!regex) return new RegExp(String(query).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), flags);
+    try { return new RegExp(query, flags); }
+    catch (e) { throw new Error('Invalid regex ' + JSON.stringify(query) + ': ' + e.message); }
+  }
+
+  function scopeRoot(fdoc, selector) {
     const root = selector ? fdoc.querySelector(selector) : fdoc.body;
     if (!root) throw new Error('Element not found: ' + selector);
+    return root;
+  }
+
+  // --- Extract visible text with positions (DOM-based OCR) ---
+  // Blocks mode (default): positioned text blocks, with selector scope, region
+  // filter {rx,ry,rw,rh}, max and offset paging. format:"text" instead returns
+  // the scope's text as one string (line breaks kept), paged by offset/maxChars.
+  function extractText({ selector, region, max = 500, frame, format = 'blocks',
+    includeHidden = false, maxChars = 20000, offset = 0 } = {}) {
+    const { root: fdoc, off, framePath } = frameCtx(frame);
+    const root = scopeRoot(fdoc, selector);
+    const start = Math.max(0, Math.floor(Number(offset) || 0));
+
+    if (format === 'text') {
+      if (region) throw new Error('region is not supported with format "text"; use a selector to scope instead');
+      const full = normalizeText(scopeText(root, includeHidden));
+      const limit = Math.max(1, Math.min(Math.floor(Number(maxChars) || 20000), 500000));
+      const text = full.substring(start, start + limit);
+      const end = start + text.length;
+      const res = {
+        frame: framePath || undefined, format: 'text',
+        totalLength: full.length, offset: start, length: text.length,
+        truncated: end < full.length, text,
+      };
+      if (end < full.length) res.nextOffset = end;
+      return res;
+    }
+    if (format !== 'blocks') throw new Error('format must be "blocks" or "text"');
 
     const walker = fdoc.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
       acceptNode(node) {
         if (!node.textContent.trim()) return NodeFilter.FILTER_REJECT;
         const el = node.parentElement;
-        if (!el) return NodeFilter.FILTER_REJECT;
+        if (!el || NON_TEXT_TAGS.has(el.tagName)) return NodeFilter.FILTER_REJECT;
+        if (includeHidden) return NodeFilter.FILTER_ACCEPT;
         const st = gcs(el);
         if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return NodeFilter.FILTER_REJECT;
         return NodeFilter.FILTER_ACCEPT;
@@ -340,10 +409,11 @@
     }
 
     const out = [];
+    let seen = 0, truncated = false;
     for (const [el, texts] of blocks) {
-      if (out.length >= max) break;
       const r = el.getBoundingClientRect();
-      if (r.width < 1 || r.height < 1) continue;
+      const zero = r.width < 1 || r.height < 1;
+      if (zero && !includeHidden) continue;
       // Region filter: skip if outside specified rectangle
       if (region) {
         const { rx, ry, rw, rh } = region;
@@ -351,29 +421,70 @@
       }
       const text = texts.join(' ').trim();
       if (!text) continue;
-      out.push({
+      if (seen++ < start) continue;
+      if (out.length >= max) { truncated = true; break; }
+      const block = {
         text: text.substring(0, 500),
         x: Math.round(r.x + off.x), y: Math.round(r.y + off.y),
         w: Math.round(r.width), h: Math.round(r.height),
         tag: el.tagName.toLowerCase(),
-      });
+      };
+      if (includeHidden && (zero || isStyleHidden(el))) block.hidden = true;
+      out.push(block);
     }
-    return { viewport: viewport(), frame: framePath || undefined, count: out.length, blocks: out };
+    const res = { viewport: viewport(), frame: framePath || undefined, count: out.length, blocks: out };
+    if (start) res.offset = start;
+    if (truncated) { res.truncated = true; res.nextOffset = start + out.length; }
+    return res;
   }
 
   // --- Find elements by visible text (like Cmd+F but structured) ---
-  function findText({ query, max = 20, caseSensitive = false, frame }) {
+  // Element mode (default): each element whose own text matches, with its
+  // position and a selector. With context (chars) or contextLines, matches
+  // are searched in the scope's whole text instead, and each hit comes back
+  // with the surrounding text, so a match can span elements.
+  function findText({ query, max = 20, caseSensitive = false, frame, regex = false, selector,
+    includeHidden = false, context = 0, contextLines = 0 }) {
     if (!query) throw new Error('query is required');
     const { root: fdoc, off, framePath } = frameCtx(frame);
-    const q = caseSensitive ? query : query.toLowerCase();
-    const walker = fdoc.createTreeWalker(fdoc.body, NodeFilter.SHOW_TEXT, {
+    const root = scopeRoot(fdoc, selector);
+    const re = textMatcher(query, { regex, caseSensitive });
+    const tester = new RegExp(re.source, re.flags.replace('g', ''));
+    const ctxChars = Math.max(0, Math.min(Math.floor(Number(context) || 0), 5000));
+    const ctxLines = Math.max(0, Math.min(Math.floor(Number(contextLines) || 0), 50));
+
+    if (ctxChars || ctxLines) {
+      const text = normalizeText(scopeText(root, includeHidden));
+      const hits = [];
+      if (ctxLines) {
+        const lines = text.split('\n');
+        for (let i = 0; i < lines.length && hits.length < max; i++) {
+          const m = lines[i].match(tester);
+          if (!m) continue;
+          hits.push({
+            line: i + 1, match: m[0],
+            context: lines.slice(Math.max(0, i - ctxLines), i + ctxLines + 1).join('\n'),
+          });
+        }
+      } else {
+        let m;
+        re.lastIndex = 0;
+        while (hits.length < max && (m = re.exec(text))) {
+          if (m[0] === '') { re.lastIndex++; continue; }
+          const from = Math.max(0, m.index - ctxChars);
+          const to = Math.min(text.length, m.index + m[0].length + ctxChars);
+          hits.push({ index: m.index, match: m[0], context: text.substring(from, to) });
+        }
+      }
+      return { query, frame: framePath || undefined, mode: 'context', textLength: text.length, found: hits.length, hits };
+    }
+
+    const walker = fdoc.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
       acceptNode(node) {
-        const t = caseSensitive ? node.textContent : node.textContent.toLowerCase();
-        if (!t.includes(q)) return NodeFilter.FILTER_REJECT;
+        if (!tester.test(node.textContent)) return NodeFilter.FILTER_REJECT;
         const el = node.parentElement;
-        if (!el) return NodeFilter.FILTER_REJECT;
-        const st = gcs(el);
-        if (st.display === 'none' || st.visibility === 'hidden') return NodeFilter.FILTER_REJECT;
+        if (!el || NON_TEXT_TAGS.has(el.tagName)) return NodeFilter.FILTER_REJECT;
+        if (!includeHidden && isStyleHidden(el)) return NodeFilter.FILTER_REJECT;
         return NodeFilter.FILTER_ACCEPT;
       }
     });
@@ -386,13 +497,18 @@
       if (seen.has(el)) continue;
       seen.add(el);
       const r = el.getBoundingClientRect();
-      out.push({
-        text: el.innerText.substring(0, 300),
+      const hidden = includeHidden && (r.width < 1 || r.height < 1 || isStyleHidden(el));
+      const own = hidden ? el.textContent : (el.innerText ?? el.textContent);
+      const item = {
+        text: String(own || '').substring(0, 300),
         x: Math.round(r.x + off.x), y: Math.round(r.y + off.y),
         w: Math.round(r.width), h: Math.round(r.height),
         tag: el.tagName.toLowerCase(),
         selector: sel(el),
-      });
+      };
+      if (regex) { const m = walker.currentNode.textContent.match(tester); if (m) item.match = m[0]; }
+      if (hidden) item.hidden = true;
+      out.push(item);
     }
     return { query, frame: framePath || undefined, found: out.length, results: out };
   }
@@ -581,7 +697,7 @@
     if (aria) return aria.trim().substring(0, 120);
     const lblId = el.getAttribute('aria-labelledby');
     if (lblId) {
-      const lbl = document.getElementById(lblId);
+      const lbl = (el.ownerDocument || document).getElementById(lblId);
       if (lbl) return lbl.textContent.trim().substring(0, 120);
     }
     return null;
@@ -731,13 +847,382 @@
     };
   }
 
+  // --- read_form: full form state for an agent (bd turboweb-ai5.3) ---
+  // Like inspectForm, but meant to be read directly: checked/selected state,
+  // option and radio/checkbox-group labels, validation state, and optionally
+  // the name=value pairs exactly as the form would submit them. Pure DOM
+  // reads; password values are never returned.
+  const FORM_ERROR_SELECTORS = [
+    '[role="alert"]', '.error', '.errors', '.error-message', '.errorMessage', '.form-error',
+    '.invalid-feedback', '.field-validation-error', '.validation-error', '.validation-message',
+    '.help-block.error', '.text-danger', '.mat-error', 'mat-error', '.ng-invalid.ng-touched',
+  ].join(',');
+  const NON_VALUE_INPUT_TYPES = new Set(['submit', 'button', 'reset', 'image']);
+
+  function elVisible(el) {
+    const r = el.getBoundingClientRect();
+    if (r.width < 1 || r.height < 1) return false;
+    return !isStyleHidden(el);
+  }
+
+  // Custom-styled radios/checkboxes hide the native input behind a label;
+  // count them visible when their label is.
+  function fieldVisible(el) {
+    if (elVisible(el)) return true;
+    if ((el.type === 'checkbox' || el.type === 'radio') && el.labels) {
+      for (const l of el.labels) if (elVisible(l)) return true;
+    }
+    return false;
+  }
+
+  function fieldInvalid(el) {
+    if (el.getAttribute('aria-invalid') === 'true') return true;
+    const cl = el.classList;
+    if (cl && (cl.contains('is-invalid') || cl.contains('input-validation-error')
+      || (cl.contains('ng-invalid') && (cl.contains('ng-touched') || cl.contains('ng-dirty'))))) return true;
+    return !!(el.validity && !el.validity.valid);
+  }
+
+  function resolveFormContainer(doc, selector) {
+    if (selector) {
+      const el = doc.querySelector(selector);
+      if (!el) throw new Error('Form not found: ' + selector);
+      return { form: el.tagName === 'FORM' ? el : null, container: el };
+    }
+    let best = null, bestCount = -1;
+    for (const f of doc.querySelectorAll('form')) {
+      const n = f.querySelectorAll('input,select,textarea,[contenteditable]').length;
+      if (n > bestCount) { best = f; bestCount = n; }
+    }
+    return { form: best, container: best || doc.body };
+  }
+
+  // Name/value pairs as the browser (or jQuery's .serialize()) would submit:
+  // named, enabled, checked when checkable, every selected option of a select.
+  // File inputs and buttons are left out.
+  function serializeControls(els) {
+    const pairs = [];
+    for (const el of els) {
+      const name = el.getAttribute('name');
+      if (!name || el.matches(':disabled')) continue;
+      const type = el.tagName === 'INPUT' ? (el.type || 'text') : el.tagName.toLowerCase();
+      if (NON_VALUE_INPUT_TYPES.has(type) || type === 'file') continue;
+      if ((type === 'checkbox' || type === 'radio') && !el.checked) continue;
+      if (type === 'password') { pairs.push([name, el.value ? '[redacted]' : '']); continue; }
+      if (el.tagName === 'SELECT') {
+        for (const o of el.options) if (o.selected && !o.disabled) pairs.push([name, o.value]);
+        continue;
+      }
+      pairs.push([name, el.value]);
+    }
+    return pairs;
+  }
+
+  function readForm({ selector, visibleOnly = false, includeHidden = false, serialize = false,
+    includeOptions = true, errors = true, frame } = {}) {
+    const { root: doc, framePath } = frameCtx(frame);
+    const { form, container } = resolveFormContainer(doc, selector);
+
+    // form.elements also picks up controls outside the <form> tag that join
+    // it through a form="id" attribute.
+    const controls = form
+      ? [...form.elements].filter((e) => e.tagName === 'INPUT' || e.tagName === 'SELECT' || e.tagName === 'TEXTAREA')
+      : [...container.querySelectorAll('input,select,textarea')];
+    const editables = [...container.querySelectorAll('[contenteditable=""],[contenteditable="true"]')];
+
+    const fields = [];
+    let skippedInvisible = 0;
+    for (const el of [...controls, ...editables]) {
+      const isCE = !(el.tagName === 'INPUT' || el.tagName === 'SELECT' || el.tagName === 'TEXTAREA');
+      const type = isCE ? 'contenteditable' : (el.tagName === 'INPUT' ? (el.type || 'text') : el.tagName.toLowerCase());
+      if (NON_VALUE_INPUT_TYPES.has(type)) continue;
+      if (type === 'hidden' && !includeHidden) continue;
+      const visible = type !== 'hidden' && fieldVisible(el);
+      if (visibleOnly && !visible) { skippedInvisible++; continue; }
+
+      const f = { tag: el.tagName.toLowerCase(), type };
+      const name = el.getAttribute('name');
+      if (name) f.name = name;
+      if (el.id) f.id = el.id;
+      const label = labelFor(el);
+      if (label) f.label = label;
+      if (type === 'password') {
+        f.value = '';
+        if (el.value) f.valueRedacted = true;
+      } else if (type === 'file') {
+        f.value = [...(el.files || [])].map((x) => x.name).join(', ');
+      } else {
+        f.value = isCE ? (el.textContent || '') : (el.value ?? '');
+      }
+      if (type === 'checkbox' || type === 'radio') f.checked = !!el.checked;
+      if (el.tagName === 'SELECT') {
+        if (el.multiple) f.multiple = true;
+        const sel0 = [...el.options].filter((o) => o.selected);
+        f.selectedText = sel0.map((o) => o.text.trim()).join(', ');
+        if (includeOptions) {
+          f.options = [...el.options].slice(0, 200).map((o) => {
+            const opt = { value: o.value, text: o.text.trim() };
+            if (o.selected) opt.selected = true;
+            if (o.disabled) opt.disabled = true;
+            return opt;
+          });
+          if (el.options.length > 200) f.optionsTruncated = el.options.length;
+        }
+      }
+      const ph = el.getAttribute('placeholder');
+      if (ph) f.placeholder = ph;
+      if (el.required) f.required = true;
+      if (isCE ? false : el.matches(':disabled')) f.disabled = true;
+      if (el.readOnly) f.readonly = true;
+      f.visible = visible;
+      if (errors && !isCE && fieldInvalid(el)) {
+        f.invalid = true;
+        if (el.validationMessage) f.validationMessage = el.validationMessage;
+      }
+      f.selector = sel(el);
+      fields.push(f);
+    }
+
+    const out = {
+      frame: framePath || undefined,
+      form: {
+        action: form ? (form.getAttribute('action') || '') : '',
+        actionUrl: form ? form.action : undefined,
+        method: form ? (form.getAttribute('method') || 'get').toLowerCase() : '',
+        id: form && form.id ? form.id : undefined,
+        name: form ? (form.getAttribute('name') || undefined) : undefined,
+        selector: form ? sel(form) : (selector ? sel(container) : ''),
+        location: location.href,
+      },
+      count: fields.length,
+      fields,
+    };
+    if (skippedInvisible) out.skippedInvisible = skippedInvisible;
+
+    // Radio and checkbox groups, keyed by name, with each choice's label text:
+    // the "which chip/option is picked" question in one place.
+    if (includeOptions) {
+      const groups = new Map();
+      for (const el of controls) {
+        if (el.tagName !== 'INPUT' || (el.type !== 'radio' && el.type !== 'checkbox')) continue;
+        const name = el.getAttribute('name');
+        if (!name) continue;
+        if (visibleOnly && !fieldVisible(el)) continue;
+        if (!groups.has(name)) {
+          const fs = el.closest('fieldset');
+          const legend = fs && fs.querySelector('legend');
+          const rg = el.closest('[role="radiogroup"],[role="group"]');
+          groups.set(name, {
+            name, type: el.type,
+            label: (legend && legend.textContent.trim().substring(0, 120))
+              || (rg && labelFor(rg)) || undefined,
+            options: [],
+          });
+        }
+        const opt = { value: el.value, label: labelFor(el) || undefined, checked: !!el.checked };
+        if (el.matches(':disabled')) opt.disabled = true;
+        groups.get(name).options.push(opt);
+      }
+      const list = [];
+      for (const g of groups.values()) {
+        if (g.type === 'checkbox' && g.options.length < 2) continue; // a lone checkbox is just a field
+        const picked = g.options.filter((o) => o.checked).map((o) => o.value);
+        g.value = g.type === 'radio' ? (picked[0] ?? null) : picked;
+        list.push(g);
+      }
+      if (list.length) out.groups = list;
+    }
+
+    if (serialize) {
+      const pairs = serializeControls(controls);
+      out.pairs = pairs;
+      out.serialized = new URLSearchParams(pairs).toString();
+    }
+
+    if (errors) {
+      // Visible error text: inside the form, plus page-level alerts (toasts
+      // often render outside it). Nested matches count once.
+      const found = new Set();
+      const consider = (el) => {
+        if (found.has(el) || el.matches('input,select,textarea')) return;
+        if (!elVisible(el)) return;
+        if (!(el.innerText ?? el.textContent ?? '').trim()) return;
+        found.add(el);
+      };
+      container.querySelectorAll(FORM_ERROR_SELECTORS).forEach(consider);
+      doc.querySelectorAll('[role="alert"],[aria-live="assertive"]').forEach(consider);
+      const list = [];
+      for (const el of found) {
+        let p = el.parentElement, nested = false;
+        while (p) { if (found.has(p)) { nested = true; break; } p = p.parentElement; }
+        if (nested) continue;
+        list.push({
+          text: (el.innerText ?? el.textContent).trim().replace(/\s+/g, ' ').substring(0, 300),
+          selector: sel(el),
+        });
+        if (list.length >= 30) break;
+      }
+      out.errors = list;
+    }
+    return out;
+  }
+
+  // --- extract_table: rows mapped to header names (bd turboweb-ai5.7) ---
+  // Works on native <table>s and ARIA tables/grids. Rows come back as
+  // {header: cellText} objects, optionally filtered by row text and trimmed
+  // to chosen columns. Cells are placed by colspan; rowspan is not expanded.
+  const ARIA_TABLE = '[role="table"],[role="grid"],[role="treegrid"]';
+  const ARIA_CELL = '[role="cell"],[role="gridcell"],[role="columnheader"],[role="rowheader"]';
+
+  function cellText(el) {
+    return String(el.innerText ?? el.textContent ?? '').replace(/\s+/g, ' ').trim().substring(0, 500);
+  }
+
+  function tableModel(t) {
+    const native = t.tagName === 'TABLE';
+    let rows;
+    if (native) rows = [...t.rows];
+    else rows = [...t.querySelectorAll('[role="row"]')].filter((r) => r.closest(ARIA_TABLE) === t);
+    const cellsOf = native
+      ? (r) => [...r.cells]
+      : (r) => [...r.querySelectorAll(ARIA_CELL)].filter((c) => c.closest('[role="row"]') === r);
+    const isHeaderCell = (c) => c.tagName === 'TH' || c.getAttribute('role') === 'columnheader';
+
+    // Header row: the last <thead> row, else the first row made only of
+    // header cells, else none (columns get positional names).
+    let headerRow = null;
+    const headRows = new Set();
+    if (native && t.tHead && t.tHead.rows.length) {
+      for (const r of t.tHead.rows) headRows.add(r);
+      headerRow = t.tHead.rows[t.tHead.rows.length - 1];
+    } else {
+      for (const r of rows) {
+        const cs = cellsOf(r);
+        if (!cs.length) continue;
+        if (cs.every(isHeaderCell)) { headerRow = r; headRows.add(r); }
+        break;
+      }
+    }
+
+    const span = (c) => Math.max(1, Math.min(parseInt(c.getAttribute('colspan') || '1', 10) || 1, 100));
+    const names = [];
+    if (headerRow) {
+      for (const c of cellsOf(headerRow)) {
+        const txt = cellText(c);
+        for (let i = 0; i < span(c); i++) names.push(txt);
+      }
+    }
+    const dataRows = rows.filter((r) => !headRows.has(r) && cellsOf(r).length);
+    let width = names.length;
+    for (const r of dataRows) width = Math.max(width, cellsOf(r).reduce((n, c) => n + span(c), 0));
+    // Unique, non-empty header names: blanks become colN, repeats get " (2)".
+    const used = new Map();
+    const headers = [];
+    for (let i = 0; i < width; i++) {
+      let h = names[i] || ('col' + (i + 1));
+      const n = (used.get(h) || 0) + 1;
+      used.set(h, n);
+      if (n > 1) h = h + ' (' + n + ')';
+      headers.push(h);
+    }
+    return { headers, dataRows, cellsOf, span, native };
+  }
+
+  function extractTable({ selector, hasHeader, rowText, rowRegex, columns, includeLinks = false,
+    caseSensitive = false, limit = 100, offset = 0, frame } = {}) {
+    const { root: doc, framePath } = frameCtx(frame);
+    const isTable = (el) => el.tagName === 'TABLE' || el.matches(ARIA_TABLE);
+    let scope = doc;
+    let table = null;
+    if (selector) {
+      const el = doc.querySelector(selector);
+      if (!el) throw new Error('Element not found: ' + selector);
+      if (isTable(el)) table = el; else scope = el;
+    }
+    const candidates = table ? [table] : [...scope.querySelectorAll('table,' + ARIA_TABLE)];
+    if (!candidates.length) throw new Error('No table found' + (selector ? ' in ' + selector : ' on the page'));
+
+    let model;
+    if (hasHeader) {
+      const want = String(hasHeader).toLowerCase();
+      for (const t of candidates) {
+        const m = tableModel(t);
+        if (m.headers.some((h) => h.toLowerCase().includes(want))) { table = t; model = m; break; }
+      }
+      if (!table) throw new Error('No table has a header containing ' + JSON.stringify(hasHeader) + ' (' + candidates.length + ' table(s) checked)');
+    } else if (!table) {
+      // The table with the most data rows: layout tables are usually small.
+      let best = -1;
+      for (const t of candidates) {
+        const m = tableModel(t);
+        if (m.dataRows.length > best) { best = m.dataRows.length; table = t; model = m; }
+      }
+    }
+    if (!model) model = tableModel(table);
+    const { headers, dataRows, cellsOf, span } = model;
+
+    let keep = null, missingColumns;
+    if (Array.isArray(columns) && columns.length) {
+      keep = [];
+      missingColumns = [];
+      for (const c of columns) {
+        const want = String(c);
+        let i = headers.indexOf(want);
+        if (i < 0) i = headers.findIndex((h) => h.toLowerCase() === want.toLowerCase());
+        if (i < 0) missingColumns.push(want); else keep.push(i);
+      }
+    }
+
+    let filter = null;
+    if (rowRegex) filter = textMatcher(rowRegex, { regex: true, caseSensitive });
+    else if (rowText) filter = textMatcher(rowText, { regex: false, caseSensitive });
+    const tester = filter && new RegExp(filter.source, filter.flags.replace('g', ''));
+
+    const start = Math.max(0, Math.floor(Number(offset) || 0));
+    const max = Math.max(1, Math.min(Math.floor(Number(limit) || 100), 1000));
+    const out = [];
+    let matched = 0;
+    dataRows.forEach((r, index) => {
+      const texts = new Array(headers.length).fill('');
+      let pos = 0;
+      for (const c of cellsOf(r)) {
+        if (pos < texts.length) texts[pos] = cellText(c);
+        pos += span(c);
+      }
+      if (tester && !tester.test(texts.join(' | '))) return;
+      if (matched++ < start || out.length >= max) return;
+      const cells = {};
+      for (const i of (keep || headers.map((_, j) => j))) cells[headers[i]] = texts[i];
+      const row = { index, cells, selector: sel(r) };
+      if (includeLinks) {
+        const links = [...r.querySelectorAll('a[href]')].slice(0, 20)
+          .map((a) => ({ text: cellText(a).substring(0, 120), href: a.href }));
+        if (links.length) row.links = links;
+      }
+      out.push(row);
+    });
+
+    const res = {
+      frame: framePath || undefined,
+      table: { selector: sel(table), rowCount: dataRows.length, tablesFound: candidates.length },
+      headers: keep ? keep.map((i) => headers[i]) : headers,
+      matched,
+      offset: start,
+      returned: out.length,
+      rows: out,
+    };
+    if (missingColumns && missingColumns.length) res.missingColumns = missingColumns;
+    if (start + out.length < matched) res.nextOffset = start + out.length;
+    return res;
+  }
+
   // --- Page capability probe ---
   // Best-effort diagnostics so an agent can route around a page's constraints
   // up front instead of discovering each broken tool one failed call at a
   // time. The CSP-eval check is deliberately NOT done here: content scripts
   // run in an isolated world the page CSP does not govern, so background.js
   // probes the page's MAIN world for that and merges it into the result.
-  function pageCapabilities() {
+  function pageCapabilities({ textHead = 0 } = {}) {
     const q = (s) => { try { return document.querySelector(s); } catch { return null; } };
 
     let framework = 'unknown';
@@ -751,12 +1236,84 @@
       if (el.shadowRoot) shadowRoots++;
     }
 
-    return {
+    const frameEls = [...document.querySelectorAll('iframe,frame')];
+    const bodyText = document.body ? (document.body.innerText ?? document.body.textContent ?? '') : '';
+    const head = Math.max(0, Math.min(Number(textHead) || 0, 20000));
+    let hasFocus = false;
+    try { hasFocus = document.hasFocus(); } catch { hasFocus = false; }
+
+    const out = {
+      // Page status: the fields agents kept hand-probing (title, url,
+      // readyState, body text length) so one call answers "where am I and
+      // has it loaded?".
+      url: location.href,
+      title: document.title,
+      readyState: document.readyState,
+      contentType: document.contentType || undefined,
+      visibilityState: document.visibilityState,
+      hasFocus,
+      bodyTextLength: bodyText.length,
       framework,
       monaco_present: !!(window.monaco || q('.monaco-editor')),
-      iframes_count: document.querySelectorAll('iframe,frame').length,
+      iframes_count: frameEls.length,
+      iframes: frameEls.slice(0, 20).map((el) => ({
+        selector: sel(el),
+        src: el.getAttribute('src') || undefined,
+        name: el.getAttribute('name') || undefined,
+      })),
       shadow_roots_count: shadowRoots,
+      meta_http_equiv: [...document.querySelectorAll('meta[http-equiv]')].slice(0, 20).map((m) => ({
+        httpEquiv: m.getAttribute('http-equiv'),
+        content: (m.getAttribute('content') || '').substring(0, 300),
+      })),
+      layout: layoutMetrics(),
     };
+    if (head > 0) out.textHead = bodyText.substring(0, head);
+    return out;
+  }
+
+  // Document scroll metrics plus the elements responsible for horizontal
+  // overflow. An "offender" sticks out past the right edge of the layout
+  // viewport and its parent does not, so a wide wrapper and everything inside
+  // it count once (the wrapper). The worst five come back, by overshoot.
+  function layoutMetrics() {
+    const de = document.documentElement;
+    const clientWidth = de.clientWidth;
+    const metrics = {
+      clientWidth,
+      clientHeight: de.clientHeight,
+      scrollWidth: de.scrollWidth,
+      scrollHeight: de.scrollHeight,
+      scrollX: Math.round(window.scrollX || 0),
+      scrollY: Math.round(window.scrollY || 0),
+      overflowX: de.scrollWidth > clientWidth,
+      offenders: [],
+    };
+    if (!clientWidth || !document.body) return metrics;
+    const sx = window.scrollX || 0;
+    const past = new Set();
+    const all = document.body.querySelectorAll('*');
+    if (all.length > 20000) { metrics.offendersSkipped = 'too many elements'; return metrics; }
+    for (const el of all) {
+      const r = el.getBoundingClientRect();
+      if (r.width < 1 || r.height < 1) continue;
+      if (r.right + sx > clientWidth + 1) past.add(el);
+    }
+    const roots = [];
+    for (const el of past) {
+      if (past.has(el.parentElement)) continue;
+      const r = el.getBoundingClientRect();
+      roots.push({ el, right: Math.round(r.right + sx), width: Math.round(r.width) });
+    }
+    roots.sort((a, b) => b.right - a.right);
+    metrics.offenders = roots.slice(0, 5).map(({ el, right, width }) => ({
+      selector: sel(el),
+      tag: el.tagName.toLowerCase(),
+      right,
+      width,
+      overflowBy: right - clientWidth,
+    }));
+    return metrics;
   }
 
   // Resolve a CSS selector preferring the first visible match when multiple
@@ -3192,7 +3749,7 @@
     const READING_ACTIONS = new Set([
       'find_text', 'extract_text', 'inspect', 'get_interactive_map',
       'get_html', 'page_yaml', 'get_page_structure', 'dom_snapshot',
-      'get_accessibility_tree', 'query_elements', 'describe', 'turbo_snapshot',
+      'get_accessibility_tree', 'query_elements', 'read_form', 'extract_table', 'describe', 'turbo_snapshot',
       'list_frames',
     ]);
 
@@ -3216,6 +3773,8 @@
       ['dom_snapshot',        'sweep'],
       ['get_accessibility_tree', 'sweep'],
       ['query_elements',      'sweep'],
+      ['read_form',           'sweep'],
+      ['extract_table',       'sweep'],
       ['list_frames',         'sweep'],
       // Browser-state read → corner pulse
       ['get_cookies',         'pulse'],
@@ -3695,7 +4254,9 @@
       list_frames: () => listFrames(),
       navigate_frame: (p) => navigateFrame(p),
       inspect_form: (p) => inspectForm(p),
-      page_capabilities: () => pageCapabilities(),
+      read_form: (p) => readForm(p),
+      extract_table: (p) => extractTable(p),
+      page_capabilities: (p) => pageCapabilities(p),
       click: (p) => clickElement(p),
       prepare_for_user_click: (p) => prepareForUserClick(p),
       type_text: (p) => typeText(p),

@@ -114,7 +114,7 @@ function summariseResult(action, result) {
     if (action === 'list_tabs' && Array.isArray(result)) return `${result.length} tabs`;
     if (action === 'find_text') return `${result.found ?? result.results?.length ?? 0} matches`;
     if (action === 'get_interactive_map') return `${result.elements?.length ?? 0} elements`;
-    if (action === 'extract_text') return `${result.count ?? 0} blocks`;
+    if (action === 'extract_text') return result.format === 'text' ? `${result.length ?? 0} chars` : `${result.count ?? 0} blocks`;
     if (action === 'click') return result.clicked || 'clicked';
     if (action === 'type_text') return `typed ${result.typed ?? 0} chars`;
     if (action === 'scroll') return `scroll ${result.scrollX ?? 0},${result.scrollY ?? 0}`;
@@ -1077,6 +1077,7 @@ async function ensureContentScript(tabId) {
 const FRAME_LOCAL_ACTIONS = new Set([
   'extract_text', 'find_text', 'inspect', 'get_interactive_map', 'query_elements',
   'click', 'type_text', 'fill_input', 'scroll', 'scroll_into_view', 'get_html', 'get_page_structure',
+  'read_form', 'extract_table',
 ]);
 
 // Actions that legitimately receive a `frame` param but resolve it themselves in
@@ -2106,11 +2107,15 @@ async function dispatch(action, params) {
     case 'extract_text':
       return await toContent(params.tabId, 'extract_text', {
         selector: params.selector, region: params.region, max: params.max, frame: params.frame,
+        format: params.format, includeHidden: params.includeHidden,
+        maxChars: params.maxChars, offset: params.offset,
       });
 
     case 'find_text':
       return await toContent(params.tabId, 'find_text', {
         query: params.query, max: params.max, caseSensitive: params.caseSensitive, frame: params.frame,
+        regex: params.regex, selector: params.selector, includeHidden: params.includeHidden,
+        context: params.context, contextLines: params.contextLines,
       });
 
     case 'inspect':
@@ -2132,7 +2137,7 @@ async function dispatch(action, params) {
 
     case 'page_capabilities': {
       const tid = await resolveTab(params.tabId);
-      const page = await toContent(tid, 'page_capabilities');
+      const page = await toContent(tid, 'page_capabilities', { textHead: params.textHead });
       // The CSP eval probe must run in the page's MAIN world: execute_js runs
       // there and the page's own CSP (not the extension's) governs eval. A
       // strict script-src without 'unsafe-eval' makes execute_js silently
@@ -2216,6 +2221,21 @@ async function dispatch(action, params) {
 
     case 'inject_script':
       return await toContent(params.tabId, 'inject_script', { code: params.code });
+
+    case 'read_form':
+      return await toContent(params.tabId, 'read_form', {
+        selector: params.selector, visibleOnly: params.visibleOnly, includeHidden: params.includeHidden,
+        serialize: params.serialize, includeOptions: params.includeOptions, errors: params.errors,
+        frame: params.frame,
+      });
+
+    case 'extract_table':
+      return await toContent(params.tabId, 'extract_table', {
+        selector: params.selector, hasHeader: params.hasHeader, rowText: params.rowText,
+        rowRegex: params.rowRegex, columns: params.columns, includeLinks: params.includeLinks,
+        caseSensitive: params.caseSensitive, limit: params.limit, offset: params.offset,
+        frame: params.frame,
+      });
 
     case 'inspect_form': {
       // try_url_prefill's discovery/verification action. If `url` is given

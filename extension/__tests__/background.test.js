@@ -1781,3 +1781,28 @@ describe('ping/pong health check', () => {
     expect(ws.close).toHaveBeenCalled(); // timeout still fired
   });
 });
+
+// ============================================================
+// Read tools added for bd epic turboweb-ai5 route `frame` like the other
+// frame-local DOM reads (resolved to a frameId, offset injected).
+// ============================================================
+describe('read tools frame routing', () => {
+  it.each(['read_form', 'extract_table'])('toContent routes %s to the resolved frame', async (action) => {
+    let actionSend = null;
+    chrome.tabs.sendMessage.mockImplementation((id, msg, opts, cb) => {
+      if (msg.action === 'ping') { if (cb) cb({ ok: true }); return; }
+      if (msg.action === '__locate_child_frame') {
+        chrome.runtime.onMessage._fire({ action: '__frame_probe_ack', nonce: msg.params.nonce }, { frameId: 6 });
+        if (cb) cb({ ok: true, origin: { x: 1, y: 2 } });
+        return;
+      }
+      actionSend = { msg, opts };
+      if (cb) cb({ ok: true });
+    });
+    await api.toContent(1, action, { frame: '#win_open_ifm', selector: 'form' });
+    expect(actionSend.msg.action).toBe(action);
+    expect(actionSend.opts).toEqual({ frameId: 6 });
+    expect(actionSend.msg.params).toMatchObject({ selector: 'form', __framePath: '#win_open_ifm' });
+    expect(actionSend.msg.params.frame).toBeUndefined();
+  });
+});

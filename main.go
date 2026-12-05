@@ -111,6 +111,7 @@ func registerAllTools(s *server.MCPServer) {
 	registerDomTools(s)
 	registerFrameTools(s)
 	registerFormTools(s)
+	registerReadTools(s)
 	registerInteractionTools(s)
 	registerJsTools(s)
 	registerDebugTools(s)
