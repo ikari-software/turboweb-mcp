@@ -62,7 +62,10 @@ func main() {
 	s := server.NewMCPServer(
 		"turboweb",
 		serverVersion,
-		server.WithToolCapabilities(false),
+		// listChanged: the code tools come and go with the browsers that
+		// can run them (see codeexec.go).
+		server.WithToolCapabilities(true),
+		server.WithToolFilter(codeToolFilter),
 		server.WithHooks(hooks),
 		// Surface a top-level instruction the host can fold into the
 		// system prompt. Every tool call should be preceded by an
@@ -93,6 +96,7 @@ approval window yet, introduce says so: carry on and check back later.
 For deeper guidance, invoke the `+"`agent-rules`"+` prompt.
 `)),
 	)
+	mcpServer = s
 
 	registerAllTools(s)
 	registerPrompts(s)
