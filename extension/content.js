@@ -1409,7 +1409,7 @@
   }
 
   // Build a predicate from {text, textRegex}; null when neither is given.
-  function textMatcher({ text, textRegex } = {}) {
+  function targetTextMatcher({ text, textRegex } = {}) {
     if (textRegex !== undefined && textRegex !== null && textRegex !== '') {
       const re = compileTextRegex(textRegex);
       return (el) => re.test(targetText(el));
@@ -1451,13 +1451,13 @@
   // candidates before the visibility filter. Throws on bad input only.
   function findTargets(p, root = document, { defaultSelector = '*', visibleOnly = true } = {}) {
     const selector = p.selector || defaultSelector;
-    const match = textMatcher(p);
+    const match = targetTextMatcher(p);
 
     let scopes = [root];
     if (p.within) {
       const w = typeof p.within === 'object' ? p.within : { selector: String(p.within) };
       if (!w.selector && !w.text && !w.textRegex) throw new Error('within needs a selector, text or textRegex');
-      const wMatch = textMatcher(w);
+      const wMatch = targetTextMatcher(w);
       let containers = Array.from(root.querySelectorAll(w.selector || '*'));
       if (wMatch) containers = containers.filter(wMatch);
       // The nearest container: a <table> that contains the row also contains
