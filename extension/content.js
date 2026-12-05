@@ -697,7 +697,7 @@
     if (aria) return aria.trim().substring(0, 120);
     const lblId = el.getAttribute('aria-labelledby');
     if (lblId) {
-      const lbl = document.getElementById(lblId);
+      const lbl = (el.ownerDocument || document).getElementById(lblId);
       if (lbl) return lbl.textContent.trim().substring(0, 120);
     }
     return null;
@@ -829,6 +829,226 @@
       },
       fields,
     };
+  }
+
+  // --- read_form: full form state for an agent (bd turboweb-ai5.3) ---
+  // Like inspectForm, but meant to be read directly: checked/selected state,
+  // option and radio/checkbox-group labels, validation state, and optionally
+  // the name=value pairs exactly as the form would submit them. Pure DOM
+  // reads; password values are never returned.
+  const FORM_ERROR_SELECTORS = [
+    '[role="alert"]', '.error', '.errors', '.error-message', '.errorMessage', '.form-error',
+    '.invalid-feedback', '.field-validation-error', '.validation-error', '.validation-message',
+    '.help-block.error', '.text-danger', '.mat-error', 'mat-error', '.ng-invalid.ng-touched',
+  ].join(',');
+  const NON_VALUE_INPUT_TYPES = new Set(['submit', 'button', 'reset', 'image']);
+
+  function elVisible(el) {
+    const r = el.getBoundingClientRect();
+    if (r.width < 1 || r.height < 1) return false;
+    return !isStyleHidden(el);
+  }
+
+  // Custom-styled radios/checkboxes hide the native input behind a label;
+  // count them visible when their label is.
+  function fieldVisible(el) {
+    if (elVisible(el)) return true;
+    if ((el.type === 'checkbox' || el.type === 'radio') && el.labels) {
+      for (const l of el.labels) if (elVisible(l)) return true;
+    }
+    return false;
+  }
+
+  function fieldInvalid(el) {
+    if (el.getAttribute('aria-invalid') === 'true') return true;
+    const cl = el.classList;
+    if (cl && (cl.contains('is-invalid') || cl.contains('input-validation-error')
+      || (cl.contains('ng-invalid') && (cl.contains('ng-touched') || cl.contains('ng-dirty'))))) return true;
+    return !!(el.validity && !el.validity.valid);
+  }
+
+  function resolveFormContainer(doc, selector) {
+    if (selector) {
+      const el = doc.querySelector(selector);
+      if (!el) throw new Error('Form not found: ' + selector);
+      return { form: el.tagName === 'FORM' ? el : null, container: el };
+    }
+    let best = null, bestCount = -1;
+    for (const f of doc.querySelectorAll('form')) {
+      const n = f.querySelectorAll('input,select,textarea,[contenteditable]').length;
+      if (n > bestCount) { best = f; bestCount = n; }
+    }
+    return { form: best, container: best || doc.body };
+  }
+
+  // Name/value pairs as the browser (or jQuery's .serialize()) would submit:
+  // named, enabled, checked when checkable, every selected option of a select.
+  // File inputs and buttons are left out.
+  function serializeControls(els) {
+    const pairs = [];
+    for (const el of els) {
+      const name = el.getAttribute('name');
+      if (!name || el.matches(':disabled')) continue;
+      const type = el.tagName === 'INPUT' ? (el.type || 'text') : el.tagName.toLowerCase();
+      if (NON_VALUE_INPUT_TYPES.has(type) || type === 'file') continue;
+      if ((type === 'checkbox' || type === 'radio') && !el.checked) continue;
+      if (type === 'password') { pairs.push([name, el.value ? '[redacted]' : '']); continue; }
+      if (el.tagName === 'SELECT') {
+        for (const o of el.options) if (o.selected && !o.disabled) pairs.push([name, o.value]);
+        continue;
+      }
+      pairs.push([name, el.value]);
+    }
+    return pairs;
+  }
+
+  function readForm({ selector, visibleOnly = false, includeHidden = false, serialize = false,
+    includeOptions = true, errors = true, frame } = {}) {
+    const { root: doc, framePath } = frameCtx(frame);
+    const { form, container } = resolveFormContainer(doc, selector);
+
+    // form.elements also picks up controls outside the <form> tag that join
+    // it through a form="id" attribute.
+    const controls = form
+      ? [...form.elements].filter((e) => e.tagName === 'INPUT' || e.tagName === 'SELECT' || e.tagName === 'TEXTAREA')
+      : [...container.querySelectorAll('input,select,textarea')];
+    const editables = [...container.querySelectorAll('[contenteditable=""],[contenteditable="true"]')];
+
+    const fields = [];
+    let skippedInvisible = 0;
+    for (const el of [...controls, ...editables]) {
+      const isCE = !(el.tagName === 'INPUT' || el.tagName === 'SELECT' || el.tagName === 'TEXTAREA');
+      const type = isCE ? 'contenteditable' : (el.tagName === 'INPUT' ? (el.type || 'text') : el.tagName.toLowerCase());
+      if (NON_VALUE_INPUT_TYPES.has(type)) continue;
+      if (type === 'hidden' && !includeHidden) continue;
+      const visible = type !== 'hidden' && fieldVisible(el);
+      if (visibleOnly && !visible) { skippedInvisible++; continue; }
+
+      const f = { tag: el.tagName.toLowerCase(), type };
+      const name = el.getAttribute('name');
+      if (name) f.name = name;
+      if (el.id) f.id = el.id;
+      const label = labelFor(el);
+      if (label) f.label = label;
+      if (type === 'password') {
+        f.value = '';
+        if (el.value) f.valueRedacted = true;
+      } else if (type === 'file') {
+        f.value = [...(el.files || [])].map((x) => x.name).join(', ');
+      } else {
+        f.value = isCE ? (el.textContent || '') : (el.value ?? '');
+      }
+      if (type === 'checkbox' || type === 'radio') f.checked = !!el.checked;
+      if (el.tagName === 'SELECT') {
+        if (el.multiple) f.multiple = true;
+        const sel0 = [...el.options].filter((o) => o.selected);
+        f.selectedText = sel0.map((o) => o.text.trim()).join(', ');
+        if (includeOptions) {
+          f.options = [...el.options].slice(0, 200).map((o) => {
+            const opt = { value: o.value, text: o.text.trim() };
+            if (o.selected) opt.selected = true;
+            if (o.disabled) opt.disabled = true;
+            return opt;
+          });
+          if (el.options.length > 200) f.optionsTruncated = el.options.length;
+        }
+      }
+      const ph = el.getAttribute('placeholder');
+      if (ph) f.placeholder = ph;
+      if (el.required) f.required = true;
+      if (isCE ? false : el.matches(':disabled')) f.disabled = true;
+      if (el.readOnly) f.readonly = true;
+      f.visible = visible;
+      if (errors && !isCE && fieldInvalid(el)) {
+        f.invalid = true;
+        if (el.validationMessage) f.validationMessage = el.validationMessage;
+      }
+      f.selector = sel(el);
+      fields.push(f);
+    }
+
+    const out = {
+      frame: framePath || undefined,
+      form: {
+        action: form ? (form.getAttribute('action') || '') : '',
+        actionUrl: form ? form.action : undefined,
+        method: form ? (form.getAttribute('method') || 'get').toLowerCase() : '',
+        id: form && form.id ? form.id : undefined,
+        name: form ? (form.getAttribute('name') || undefined) : undefined,
+        selector: form ? sel(form) : (selector ? sel(container) : ''),
+        location: location.href,
+      },
+      count: fields.length,
+      fields,
+    };
+    if (skippedInvisible) out.skippedInvisible = skippedInvisible;
+
+    // Radio and checkbox groups, keyed by name, with each choice's label text:
+    // the "which chip/option is picked" question in one place.
+    if (includeOptions) {
+      const groups = new Map();
+      for (const el of controls) {
+        if (el.tagName !== 'INPUT' || (el.type !== 'radio' && el.type !== 'checkbox')) continue;
+        const name = el.getAttribute('name');
+        if (!name) continue;
+        if (visibleOnly && !fieldVisible(el)) continue;
+        if (!groups.has(name)) {
+          const fs = el.closest('fieldset');
+          const legend = fs && fs.querySelector('legend');
+          const rg = el.closest('[role="radiogroup"],[role="group"]');
+          groups.set(name, {
+            name, type: el.type,
+            label: (legend && legend.textContent.trim().substring(0, 120))
+              || (rg && labelFor(rg)) || undefined,
+            options: [],
+          });
+        }
+        const opt = { value: el.value, label: labelFor(el) || undefined, checked: !!el.checked };
+        if (el.matches(':disabled')) opt.disabled = true;
+        groups.get(name).options.push(opt);
+      }
+      const list = [];
+      for (const g of groups.values()) {
+        if (g.type === 'checkbox' && g.options.length < 2) continue; // a lone checkbox is just a field
+        const picked = g.options.filter((o) => o.checked).map((o) => o.value);
+        g.value = g.type === 'radio' ? (picked[0] ?? null) : picked;
+        list.push(g);
+      }
+      if (list.length) out.groups = list;
+    }
+
+    if (serialize) {
+      const pairs = serializeControls(controls);
+      out.pairs = pairs;
+      out.serialized = new URLSearchParams(pairs).toString();
+    }
+
+    if (errors) {
+      // Visible error text: inside the form, plus page-level alerts (toasts
+      // often render outside it). Nested matches count once.
+      const found = new Set();
+      const consider = (el) => {
+        if (found.has(el) || el.matches('input,select,textarea')) return;
+        if (!elVisible(el)) return;
+        if (!(el.innerText ?? el.textContent ?? '').trim()) return;
+        found.add(el);
+      };
+      container.querySelectorAll(FORM_ERROR_SELECTORS).forEach(consider);
+      doc.querySelectorAll('[role="alert"],[aria-live="assertive"]').forEach(consider);
+      const list = [];
+      for (const el of found) {
+        let p = el.parentElement, nested = false;
+        while (p) { if (found.has(p)) { nested = true; break; } p = p.parentElement; }
+        if (nested) continue;
+        list.push({
+          text: (el.innerText ?? el.textContent).trim().replace(/\s+/g, ' ').substring(0, 300),
+          selector: sel(el),
+        });
+        if (list.length >= 30) break;
+      }
+      out.errors = list;
+    }
+    return out;
   }
 
   // --- Page capability probe ---
@@ -3072,7 +3292,7 @@
     const READING_ACTIONS = new Set([
       'find_text', 'extract_text', 'inspect', 'get_interactive_map',
       'get_html', 'page_yaml', 'get_page_structure', 'dom_snapshot',
-      'get_accessibility_tree', 'query_elements', 'describe', 'turbo_snapshot',
+      'get_accessibility_tree', 'query_elements', 'read_form', 'describe', 'turbo_snapshot',
       'list_frames',
     ]);
 
@@ -3096,6 +3316,7 @@
       ['dom_snapshot',        'sweep'],
       ['get_accessibility_tree', 'sweep'],
       ['query_elements',      'sweep'],
+      ['read_form',           'sweep'],
       ['list_frames',         'sweep'],
       // Browser-state read → corner pulse
       ['get_cookies',         'pulse'],
@@ -3575,6 +3796,7 @@
       list_frames: () => listFrames(),
       navigate_frame: (p) => navigateFrame(p),
       inspect_form: (p) => inspectForm(p),
+      read_form: (p) => readForm(p),
       page_capabilities: (p) => pageCapabilities(p),
       click: (p) => clickElement(p),
       prepare_for_user_click: (p) => prepareForUserClick(p),

@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/mark3labs/mcp-go/server"
 )
 
 // callEcho runs handler against the echo mock browser and returns the
@@ -74,6 +75,38 @@ func TestHandleExtractText_ForwardsTextFormat(t *testing.T) {
 	for _, k := range []string{"format", "includeHidden", "maxChars", "offset"} {
 		if params[k] != args[k] {
 			t.Errorf("%s = %v, want %v", k, params[k], args[k])
+		}
+	}
+}
+
+func TestHandleReadForm_ForwardsOptions(t *testing.T) {
+	args := map[string]any{
+		"tabId": float64(7), "selector": "#orderForm", "visibleOnly": true, "includeHidden": true,
+		"serialize": true, "includeOptions": false, "errors": false, "frame": "#win_open_ifm",
+	}
+	action, params := callEcho(t, handleReadForm, args)
+	if action != "read_form" {
+		t.Errorf("action = %q, want read_form", action)
+	}
+	for _, k := range []string{"selector", "visibleOnly", "includeHidden", "serialize", "includeOptions", "errors", "frame"} {
+		if params[k] != args[k] {
+			t.Errorf("%s = %v, want %v", k, params[k], args[k])
+		}
+	}
+}
+
+func TestRegisterReadTools(t *testing.T) {
+	s := server.NewMCPServer("test", "1.0.0", server.WithToolCapabilities(false))
+	registerReadTools(s)
+	tools := s.ListTools()
+	tool, ok := tools["read_form"]
+	if !ok {
+		t.Fatal("read_form not registered")
+	}
+	props := tool.Tool.InputSchema.Properties
+	for _, k := range []string{"tabId", "intent", "selector", "frame", "serialize"} {
+		if _, ok := props[k]; !ok {
+			t.Errorf("read_form missing param %q", k)
 		}
 	}
 }

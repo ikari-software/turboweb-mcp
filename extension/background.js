@@ -1077,6 +1077,7 @@ async function ensureContentScript(tabId) {
 const FRAME_LOCAL_ACTIONS = new Set([
   'extract_text', 'find_text', 'inspect', 'get_interactive_map', 'query_elements',
   'click', 'type_text', 'fill_input', 'scroll', 'scroll_into_view', 'get_html', 'get_page_structure',
+  'read_form',
 ]);
 
 // Actions that legitimately receive a `frame` param but resolve it themselves in
@@ -2195,6 +2196,13 @@ async function dispatch(action, params) {
 
     case 'inject_script':
       return await toContent(params.tabId, 'inject_script', { code: params.code });
+
+    case 'read_form':
+      return await toContent(params.tabId, 'read_form', {
+        selector: params.selector, visibleOnly: params.visibleOnly, includeHidden: params.includeHidden,
+        serialize: params.serialize, includeOptions: params.includeOptions, errors: params.errors,
+        frame: params.frame,
+      });
 
     case 'inspect_form': {
       // try_url_prefill's discovery/verification action. If `url` is given

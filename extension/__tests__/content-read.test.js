@@ -13,7 +13,7 @@ beforeAll(() => {
   chrome.runtime.onMessage.addListener.mockImplementation(() => {});
   const filePath = path.resolve(__dirname, '../content.js');
   let code = fs.readFileSync(filePath, 'utf8');
-  const fns = ['sel', 'pageCapabilities', 'findText', 'extractText'].join(', ');
+  const fns = ['sel', 'pageCapabilities', 'findText', 'extractText', 'readForm'].join(', ');
   code = code.replace(/\}\)\(\);?\s*$/, `globalThis.__contentAPI = { ${fns} };\n})();`);
   new vm.Script(code, { filename: filePath }).runInThisContext();
   api = globalThis.__contentAPI;
@@ -210,5 +210,115 @@ describe('extractText text format, hidden text and paging', () => {
     const b = api.extractText({ max: 2, offset: 2 });
     expect(b.blocks.map((x) => x.text)).toEqual(['C']);
     expect(b.truncated).toBeUndefined();
+  });
+});
+
+describe('readForm', () => {
+  const FORM =
+    '<form id="orderForm" action="/quote" method="POST">' +
+    '  <label for="qty">Quantity</label><input id="qty" name="qty" value="5" required>' +
+    '  <input type="hidden" name="csrf" value="tok">' +
+    '  <input type="password" name="pw" value="hunter2">' +
+    '  <select name="country"><option value="pl">Poland</option><option value="cn" selected>China</option></select>' +
+    '  <fieldset><legend>Surface finish</legend>' +
+    '    <input type="radio" id="r1" name="finish" value="hasl"><label for="r1">HASL</label>' +
+    '    <input type="radio" id="r2" name="finish" value="enig" checked><label for="r2">ENIG</label>' +
+    '  </fieldset>' +
+    '  <input type="checkbox" id="c1" name="opts" value="a" checked><label for="c1">Opt A</label>' +
+    '  <input type="checkbox" id="c2" name="opts" value="b"><label for="c2">Opt B</label>' +
+    '  <input name="note" value="hello world" disabled>' +
+    '  <input type="email" name="email" value="not-an-email">' +
+    '  <input type="submit" value="Go">' +
+    '  <span class="field-validation-error">Email is invalid</span>' +
+    '</form>';
+
+  it('reads fields with values, labels, checked state and select text', () => {
+    document.body.innerHTML = FORM;
+    rectAll();
+    const r = api.readForm({});
+    expect(r.form).toMatchObject({ action: '/quote', method: 'post', id: 'orderForm', selector: '#orderForm' });
+    const by = (n) => r.fields.filter((f) => f.name === n);
+    expect(by('qty')[0]).toMatchObject({ type: 'text', value: '5', label: 'Quantity', required: true, visible: true });
+    expect(by('csrf')).toEqual([]); // hidden skipped by default
+    expect(by('country')[0]).toMatchObject({ value: 'cn', selectedText: 'China' });
+    expect(by('country')[0].options).toEqual([{ value: 'pl', text: 'Poland' }, { value: 'cn', text: 'China', selected: true }]);
+    expect(by('finish').map((f) => f.checked)).toEqual([false, true]);
+    expect(by('note')[0].disabled).toBe(true);
+    expect(r.fields.some((f) => f.type === 'submit')).toBe(false);
+  });
+
+  it('never returns password values', () => {
+    document.body.innerHTML = FORM;
+    rectAll();
+    const r = api.readForm({ serialize: true });
+    const pw = r.fields.find((f) => f.name === 'pw');
+    expect(pw).toMatchObject({ value: '', valueRedacted: true });
+    expect(JSON.stringify(r)).not.toContain('hunter2');
+  });
+
+  it('groups radios and checkboxes with labels and the picked values', () => {
+    document.body.innerHTML = FORM;
+    rectAll();
+    const { groups } = api.readForm({});
+    const finish = groups.find((g) => g.name === 'finish');
+    expect(finish).toMatchObject({ type: 'radio', label: 'Surface finish', value: 'enig' });
+    expect(finish.options).toEqual([
+      { value: 'hasl', label: 'HASL', checked: false },
+      { value: 'enig', label: 'ENIG', checked: true },
+    ]);
+    expect(groups.find((g) => g.name === 'opts').value).toEqual(['a']);
+  });
+
+  it('serializes like the form would submit', () => {
+    document.body.innerHTML = FORM;
+    rectAll();
+    const r = api.readForm({ serialize: true });
+    expect(r.pairs).toEqual([
+      ['qty', '5'], ['csrf', 'tok'], ['pw', '[redacted]'], ['country', 'cn'],
+      ['finish', 'enig'], ['opts', 'a'], ['email', 'not-an-email'],
+    ]);
+    expect(r.serialized).toBe('qty=5&csrf=tok&pw=%5Bredacted%5D&country=cn&finish=enig&opts=a&email=not-an-email');
+  });
+
+  it('includes hidden inputs in fields when asked', () => {
+    document.body.innerHTML = FORM;
+    rectAll();
+    const csrf = api.readForm({ includeHidden: true }).fields.find((f) => f.name === 'csrf');
+    expect(csrf).toMatchObject({ type: 'hidden', value: 'tok', visible: false });
+  });
+
+  it('reports invalid fields and visible error messages', () => {
+    document.body.innerHTML = FORM + '<div role="alert">Please fix the errors</div>';
+    rectAll();
+    const r = api.readForm({});
+    const email = r.fields.find((f) => f.name === 'email');
+    expect(email.invalid).toBe(true);
+    expect(email.validationMessage).toBeTruthy();
+    expect(r.errors.map((e) => e.text)).toEqual(['Email is invalid', 'Please fix the errors']);
+  });
+
+  it('visibleOnly drops fields the user cannot see but keeps label-visible radios', () => {
+    document.body.innerHTML =
+      '<form><input id="a" name="a"><input id="b" name="b">' +
+      '<input type="radio" id="r" name="r" value="1"><label id="rl" for="r">One</label></form>';
+    rectAll();
+    rect(document.getElementById('b'), { width: 0, height: 0 });
+    rect(document.getElementById('r'), { width: 0, height: 0 });
+    const r = api.readForm({ visibleOnly: true });
+    expect(r.fields.map((f) => f.name)).toEqual(['a', 'r']);
+    expect(r.skippedInvisible).toBe(1);
+  });
+
+  it('accepts a non-form container and includes form= associated controls', () => {
+    document.body.innerHTML =
+      '<div id="panel"><input name="x" value="1"></div>' +
+      '<form id="f"><input name="in" value="2"></form><input name="outside" form="f" value="3">';
+    rectAll();
+    expect(api.readForm({ selector: '#panel' }).fields.map((f) => f.name)).toEqual(['x']);
+    expect(api.readForm({ selector: '#f', serialize: true }).pairs).toEqual([['in', '2'], ['outside', '3']]);
+  });
+
+  it('throws when the selector matches nothing', () => {
+    expect(() => api.readForm({ selector: '#nope' })).toThrow(/Form not found/);
   });
 });
