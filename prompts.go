@@ -67,6 +67,9 @@ toast. Bypassing them with execute_js leaves the user blind.
 - execute_js is only correct for: reading window globals, computing state,
   batch DOM transforms with no per-step user-visible meaning, or inside a
   custom_tool you've already registered with the user.
+- Loading a URL → open_tab (new tab, optionally active:false) or navigate
+  (same tab), never window.open / location.href in execute_js. To show a
+  tab to the user, wake_tab with bringToFront:true.
 
 # Selector vs coords
 

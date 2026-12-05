@@ -95,10 +95,10 @@ function build() {
       // background script actually talks to: the daemon WS (:18321), the
       // native screenshot resizer (:18322), and the drag_drop_file loopback
       // file host (:18323). Chrome doesn't upgrade loopback, so this is
-      // Firefox-only. Note this CSP governs extension *pages*, not content
-      // scripts — drag_drop_file fetches the file from the content script's
-      // isolated world, which this does not gate; the :18323 entry is for
-      // defence-in-depth/consistency with the resizer convention.
+      // Firefox-only. The background script fetches drag_drop_file /
+      // set_input_files bytes from :18323 itself (then hands them to the
+      // content script), so that entry is required. If the file host had to
+      // fall back to an ephemeral port, Firefox blocks the fetch.
       m.content_security_policy = {
         extension_pages:
           "script-src 'self'; object-src 'self'; " +

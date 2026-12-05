@@ -1,6 +1,9 @@
 package main
 
 import (
+	"context"
+	"strings"
+
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 )
@@ -9,11 +12,14 @@ func registerJsTools(s *server.MCPServer) {
 	// --- execute_js ---
 	addTool(s,
 		mcp.NewTool("execute_js",
-			mcp.WithDescription("Execute JavaScript in the page's MAIN world (not isolated). Full access to page globals, frameworks (React, Vue, etc.), and APIs. Returns the result. Code is auto-wrapped in a function, so bare `return` statements work."),
-			mcp.WithString("code", mcp.Required(), mcp.Description("JavaScript code to execute. `return` works without needing an IIFE wrapper.")),
+			mcp.WithDescription("Execute JavaScript in the page's MAIN world (not isolated). Full access to page globals, frameworks (React, Vue, etc.), and APIs. Returns the result. Code is auto-wrapped in a function, so bare `return` statements work. "+
+				"Use a dedicated tool when one fits: open_tab (not window.open) and navigate (not location.href=) to load URLs, "+
+				"extract_text / find_text / query_elements to read, click / fill_input / type_text to act, set_input_files for uploads, "+
+				"capture_page to archive a page. Those work in the Firefox store build, which has no execute_js."),
+			mcp.WithString("code", mcp.Required(), mcp.Description("JavaScript code to execute (must not be empty). `return` works without needing an IIFE wrapper.")),
 			tabIDParam(),
 		),
-		passThrough("execute_js"),
+		requireCode("execute_js"),
 	)
 
 	// --- adapt_script ---
@@ -24,6 +30,19 @@ func registerJsTools(s *server.MCPServer) {
 			mcp.WithBoolean("persist", mcp.Description("Keep script in page (default false)")),
 			tabIDParam(),
 		),
-		passThrough("adapt_script"),
+		requireCode("adapt_script"),
 	)
+}
+
+// requireCode rejects a missing or blank `code` before anything reaches the
+// browser: an empty snippet can only return undefined, and agents did send
+// four of them (usage analysis, turboweb-ai5.14).
+func requireCode(action string) server.ToolHandlerFunc {
+	next := passThrough(action)
+	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		if strings.TrimSpace(toString(req.GetArguments()["code"])) == "" {
+			return mcp.NewToolResultError(action + ": code is empty. Pass the JavaScript to run, e.g. \"return document.title\"."), nil
+		}
+		return next(ctx, req)
+	}
 }

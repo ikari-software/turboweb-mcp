@@ -1952,7 +1952,8 @@
   // Runs in the user's real session, so logged-in and challenge-cleared pages
   // come out as the user sees them. Serializes a clone so the live page is
   // untouched, carrying over state that outerHTML alone would lose.
-  async function capturePage({ scroll = true } = {}) {
+  async function capturePage({ scroll = true, inlineResources = false, stripScripts = false,
+    maxResourceBytes, maxTotalBytes } = {}) {
     if (scroll) {
       const sleep = (ms) => new Promise(r => setTimeout(r, ms));
       const startY = window.scrollY;
@@ -1999,9 +2000,243 @@
           break;
       }
     }
+    if (stripScripts) {
+      clone.querySelectorAll('script, link[rel~="modulepreload"], link[rel~="preload"][as="script"]')
+        .forEach(n => n.remove());
+    }
+    let resources;
+    if (inlineResources) {
+      resources = await inlineCaptureResources(clone, { maxResourceBytes, maxTotalBytes });
+    }
     const dt = document.doctype ? new XMLSerializer().serializeToString(document.doctype) : '';
     const html = dt + clone.outerHTML;
-    return { url: location.href, title: document.title, html, length: html.length };
+    const out = { url: location.href, title: document.title, html, length: html.length };
+    if (resources) out.resources = resources;
+    return out;
+  }
+
+  // --- capture_page inlineResources ---
+  // Fetches stylesheets (following @import), CSS url() targets (images,
+  // fonts), <img> current sources and icons with the page's session, and
+  // inlines them as data: URIs so the capture renders offline. Fetching is
+  // fixed code over URLs taken from the page; nothing server-sent runs.
+  // Same-origin requests carry cookies. A cross-origin request the page's
+  // CORS rules refuse is retried by the background script, which has host
+  // permissions. Each file and the total are capped; anything over a cap is
+  // left as its original URL and counted in `skipped`.
+  const CAPTURE_DEFAULT_MAX_RESOURCE = 5 * 1024 * 1024;
+  const CAPTURE_DEFAULT_MAX_TOTAL = 25 * 1024 * 1024;
+  const CAPTURE_HARD_MAX_TOTAL = 40 * 1024 * 1024; // runtime messages top out at 64 MiB of JSON
+  const CAPTURE_MAX_IMPORT_DEPTH = 4;
+  const CAPTURE_CONCURRENCY = 6;
+
+  function blobToDataUrl(blob) {
+    return new Promise((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = () => resolve(r.result);
+      r.onerror = () => reject(r.error || new Error('read failed'));
+      r.readAsDataURL(blob);
+    });
+  }
+
+  function blobToText(blob) {
+    return new Promise((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = () => resolve(String(r.result || ''));
+      r.onerror = () => reject(r.error || new Error('read failed'));
+      r.readAsText(blob);
+    });
+  }
+
+  function captureFetchViaBackground(url, maxBytes) {
+    return new Promise((resolve, reject) => {
+      try {
+        chrome.runtime.sendMessage({ action: '__capture_fetch', url, maxBytes }, (resp) => {
+          const le = chrome.runtime.lastError;
+          if (le) return reject(new Error(le.message));
+          if (!resp || resp.error) return reject(new Error(resp?.error || 'no response'));
+          if (resp.tooLarge) return resolve({ tooLarge: true, size: resp.size });
+          const bin = atob(resp.b64 || '');
+          const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+          resolve({ blob: new Blob([bytes], { type: resp.contentType || '' }) });
+        });
+      } catch (e) { reject(e); }
+    });
+  }
+
+  function createCaptureInliner({ maxResourceBytes, maxTotalBytes } = {}) {
+    const perFile = Math.max(1, Math.min(Number(maxResourceBytes) || CAPTURE_DEFAULT_MAX_RESOURCE, CAPTURE_HARD_MAX_TOTAL));
+    const total = Math.max(1, Math.min(Number(maxTotalBytes) || CAPTURE_DEFAULT_MAX_TOTAL, CAPTURE_HARD_MAX_TOTAL));
+    const stats = { css: 0, img: 0, font: 0, other: 0, bytes: 0, skipped: 0, failed: 0,
+      maxResourceBytes: perFile, maxTotalBytes: total, failures: [] };
+    const cache = new Map(); // url -> Promise<Blob|null>
+    const note = (url, reason) => {
+      if (stats.failures.length < 25) stats.failures.push({ url: String(url).slice(0, 300), reason });
+    };
+
+    async function fetchBlob(url) {
+      const sameOrigin = new URL(url).origin === location.origin;
+      let resp = null;
+      try {
+        resp = await fetch(url, { credentials: sameOrigin ? 'include' : 'omit' });
+      } catch (e) {
+        if (sameOrigin) throw e;
+      }
+      if (resp && resp.ok) {
+        const len = Number(resp.headers?.get?.('content-length')) || 0;
+        if (len > perFile) return { tooLarge: true, size: len };
+        return { blob: await resp.blob() };
+      }
+      if (resp && !resp.ok) throw new Error('HTTP ' + resp.status);
+      // Cross-origin and refused by CORS: let the background fetch it.
+      return await captureFetchViaBackground(url, perFile);
+    }
+
+    // get resolves a URL to a Blob within the caps, or null (counted).
+    function get(url) {
+      if (cache.has(url)) return cache.get(url);
+      const p = (async () => {
+        try {
+          const r = await fetchBlob(url);
+          if (r.tooLarge || r.blob.size > perFile) {
+            stats.skipped++; note(url, 'over maxResourceBytes'); return null;
+          }
+          if (stats.bytes + r.blob.size > total) {
+            stats.skipped++; note(url, 'over maxTotalBytes'); return null;
+          }
+          stats.bytes += r.blob.size;
+          return r.blob;
+        } catch (e) {
+          stats.failed++; note(url, String(e?.message || e).slice(0, 200)); return null;
+        }
+      })();
+      cache.set(url, p);
+      return p;
+    }
+
+    function absolutize(raw, base) {
+      const u = String(raw || '').trim();
+      if (!u || /^(data|blob|about|javascript):/i.test(u) || u.startsWith('#')) return null;
+      try {
+        const abs = new URL(u, base);
+        return /^https?:$/.test(abs.protocol) ? abs.href : null;
+      } catch { return null; }
+    }
+
+    function kindOf(blob, fallback) {
+      const t = (blob.type || '').toLowerCase();
+      if (t.startsWith('image/')) return 'img';
+      if (t.startsWith('font/') || /woff|truetype|opentype|font/.test(t)) return 'font';
+      return fallback;
+    }
+
+    const counted = new Set(); // stats count distinct files, not uses
+    async function dataUrlFor(url, fallbackKind) {
+      const blob = await get(url);
+      if (!blob) return null;
+      if (!counted.has(url)) { counted.add(url); stats[kindOf(blob, fallbackKind)]++; }
+      return await blobToDataUrl(blob);
+    }
+
+    // rewriteCss inlines @import (recursively) and url() targets.
+    async function rewriteCss(text, base, depth = 0) {
+      let css = String(text || '');
+      const importRe = /@import\s+(?:url\(\s*(['"]?)([^'")]+)\1\s*\)|(['"])([^'"]+)\3)([^;]*);/gi;
+      const imports = [];
+      css.replace(importRe, (m, _q1, u1, _q2, u2, media) => { imports.push({ m, url: u1 || u2, media: (media || '').trim() }); return m; });
+      for (const imp of imports) {
+        const abs = absolutize(imp.url, base);
+        if (!abs || depth >= CAPTURE_MAX_IMPORT_DEPTH) continue;
+        const blob = await get(abs);
+        if (!blob) continue;
+        stats.css++;
+        let inner = await rewriteCss(await blobToText(blob), abs, depth + 1);
+        if (imp.media) inner = '@media ' + imp.media + ' {\n' + inner + '\n}';
+        css = css.replace(imp.m, () => inner);
+      }
+      const urlRe = /url\(\s*(['"]?)([^'")]+)\1\s*\)/gi;
+      const found = new Map();
+      css.replace(urlRe, (m, _q, u) => { found.set(m, u); return m; });
+      const entries = [...found.entries()];
+      const replaced = new Map();
+      await pool(entries, async ([m, u]) => {
+        const abs = absolutize(u, base);
+        if (!abs) return;
+        const d = await dataUrlFor(abs, 'other');
+        if (d) replaced.set(m, 'url("' + d + '")');
+      });
+      if (replaced.size) css = css.replace(urlRe, (m) => replaced.get(m) || m);
+      return css;
+    }
+
+    return { get, dataUrlFor, rewriteCss, absolutize, stats };
+  }
+
+  async function pool(items, worker, n = CAPTURE_CONCURRENCY) {
+    let i = 0;
+    const run = async () => { while (i < items.length) { const it = items[i++]; await worker(it); } };
+    await Promise.all(Array.from({ length: Math.min(n, items.length) }, run));
+  }
+
+  async function inlineCaptureResources(clone, opts) {
+    const inl = createCaptureInliner(opts);
+    const base = document.baseURI;
+
+    // 1. External stylesheets -> <style>.
+    const links = [...clone.querySelectorAll('link[rel~="stylesheet"][href]')];
+    await pool(links, async (link) => {
+      const abs = inl.absolutize(link.getAttribute('href'), base);
+      if (!abs) return;
+      const blob = await inl.get(abs);
+      if (!blob) return;
+      inl.stats.css++;
+      const style = document.createElement('style');
+      if (link.media) style.setAttribute('media', link.media);
+      style.setAttribute('data-turbo-inlined-from', abs);
+      style.textContent = await inl.rewriteCss(await blobToText(blob), abs);
+      link.replaceWith(style);
+    });
+
+    // 2. <style> blocks and style="" attributes.
+    for (const st of clone.querySelectorAll('style:not([data-turbo-inlined-from])')) {
+      if (/url\(|@import/i.test(st.textContent)) st.textContent = await inl.rewriteCss(st.textContent, base);
+    }
+    const styled = [...clone.querySelectorAll('[style*="url("]')];
+    await pool(styled, async (el) => {
+      el.setAttribute('style', await inl.rewriteCss(el.getAttribute('style'), base));
+    });
+
+    // 3. <img>: inline what the browser actually shows (currentSrc), then
+    //    drop srcset/<source> so a viewer can't pick a different candidate.
+    const liveImgs = document.documentElement.querySelectorAll('img');
+    const cloneImgs = clone.querySelectorAll('img');
+    const pairs = [];
+    for (let i = 0; i < liveImgs.length && i < cloneImgs.length; i++) pairs.push([liveImgs[i], cloneImgs[i]]);
+    await pool(pairs, async ([live, c]) => {
+      const abs = inl.absolutize(live.currentSrc || live.src, base);
+      if (!abs) return;
+      const d = await inl.dataUrlFor(abs, 'img');
+      if (!d) return;
+      c.setAttribute('src', d);
+      c.removeAttribute('srcset');
+      c.removeAttribute('sizes');
+      c.removeAttribute('loading');
+      if (c.parentElement?.tagName === 'PICTURE') {
+        c.parentElement.querySelectorAll('source').forEach(srcEl => srcEl.remove());
+      }
+    });
+
+    // 4. Icons.
+    const icons = [...clone.querySelectorAll('link[rel~="icon"][href], link[rel~="apple-touch-icon"][href]')];
+    await pool(icons, async (l) => {
+      const abs = inl.absolutize(l.getAttribute('href'), base);
+      if (!abs) return;
+      const d = await inl.dataUrlFor(abs, 'img');
+      if (d) l.setAttribute('href', d);
+    });
+
+    return inl.stats;
   }
 
   function getHTML({ selector, outer = false, maxDepth = 0, maxLength = 200000, frame }) {
@@ -2294,52 +2529,97 @@
   }
 
   // --- Drag-and-drop file upload (non-CDP fallback) ----------------------
-  // Synthesizes a real File and drops it on a drop zone, or assigns it to an
-  // <input type=file>. This never touches chrome.debugger, so it works when
+  // Synthesizes real Files and drops them on a drop zone, or assigns them to
+  // an <input type=file>. This never touches chrome.debugger, so it works when
   // CDP is unavailable and in Firefox.
   //
-  // The file bytes are fetched here, in the content script's isolated world,
-  // which is NOT subject to the page's CSP connect-src — so a strict page
-  // CSP can't block the loopback fetch. The Blob is then handed to a
-  // MAIN-world script (via injectScript / window.postMessage) so that the
-  // File/DataTransfer/DragEvent are constructed in the page's own JS realm —
-  // framework `instanceof File` checks and React's nativeEvent reads then
-  // pass. See design/drag_drop_file.md §3.3.
-  async function dragDropFile({ selector, fileName, mimeType, size, fileToken, fileHostPort }) {
+  // The bytes normally arrive in `files` ([{name, mimeType, size, b64}]),
+  // fetched from the loopback file host by the BACKGROUND script: a page
+  // fetch from an HTTPS page to http://127.0.0.1 can be refused (private
+  // network / mixed content rules), the extension's own fetch cannot. The
+  // legacy {fileToken, fileHostPort} form (an older background script) still
+  // fetches here. The Blobs are then handed to a MAIN-world script (via
+  // runDropInPage / window.postMessage) so that the File/DataTransfer/
+  // DragEvent are constructed in the page's own JS realm — framework
+  // `instanceof File` checks and React's nativeEvent reads then pass. See
+  // design/drag_drop_file.md §3.3.
+  //
+  // inputOnly (set_input_files' fallback): walk a wrapper to its descendant
+  // <input type=file>, skip the visible-size check (file inputs are usually
+  // hidden), and refuse anything that is not a file input.
+  function b64ToBlob(b64, type) {
+    const bin = atob(b64 || '');
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new Blob([bytes], { type: type || 'application/octet-stream' });
+  }
+
+  async function dragDropFile({ selector, files, inputOnly, fileName, mimeType, size, fileToken, fileHostPort }) {
     if (!selector) throw new Error('selector is required');
 
-    // 1. Resolve + sanity-check the target before fetching anything.
-    const target = document.querySelector(selector);
+    // 1. Resolve + sanity-check the target before touching any bytes.
+    let target = document.querySelector(selector);
     if (!target) throw new Error('No element matches selector: ' + selector);
-    const rect = target.getBoundingClientRect();
-    if (rect.width < 1 && rect.height < 1) {
-      throw new Error('Target element has a zero-size bounding box: ' + selector +
-        ' (an invisible element is almost certainly the wrong drop target)');
-    }
-
-    // 2. Fetch the file bytes from the loopback file host. Done here in the
-    //    isolated world so the page's CSP can't block it. A single-use
-    //    token gates the endpoint server-side.
-    const url = 'http://127.0.0.1:' + fileHostPort + '/file/' + fileToken;
-    let blob;
-    try {
-      const resp = await fetch(url);
-      if (!resp.ok) {
-        throw new Error('file host returned HTTP ' + resp.status +
-          (resp.status === 410 ? ' (file grant expired or already used — retry)' : ''));
+    if (inputOnly) {
+      if (!(target.tagName === 'INPUT' && target.type === 'file')) {
+        const inner = target.querySelector && target.querySelector('input[type=file]');
+        if (!inner) throw new Error('No <input type=file> resolved from selector ' + JSON.stringify(selector));
+        target = inner;
       }
-      blob = await resp.blob();
-    } catch (e) {
-      // Distinguish an unreachable host from an HTTP error.
-      const m = String(e?.message || e);
-      if (/HTTP \d/.test(m)) throw new Error('drag_drop_file: ' + m);
-      throw new Error('drag_drop_file: could not reach the loopback file host at ' + url + ' (' + m + ')');
+      const n = Array.isArray(files) ? files.length : 1;
+      if (!target.multiple && n > 1) throw new Error("Input is not 'multiple' but " + n + ' files were provided');
+    } else {
+      const rect = target.getBoundingClientRect();
+      if (rect.width < 1 && rect.height < 1) {
+        throw new Error('Target element has a zero-size bounding box: ' + selector +
+          ' (an invisible element is almost certainly the wrong drop target)');
+      }
     }
 
-    // 3. Hand the Blob to a MAIN-world script which builds the File +
-    //    DataTransfer in the page realm and dispatches the drop. Blobs
-    //    structured-clone cleanly across the postMessage realm boundary.
-    return await runDropInPage(selector, blob, fileName, mimeType, size);
+    // 2. Materialise the Blobs.
+    let items;
+    if (Array.isArray(files) && files.length) {
+      items = files.map(f => ({
+        blob: b64ToBlob(f.b64, f.mimeType),
+        name: f.name || 'file',
+        type: f.mimeType || 'application/octet-stream',
+        size: f.size,
+      }));
+    } else {
+      // Legacy: fetch the single grant from the page's isolated world.
+      const url = 'http://127.0.0.1:' + fileHostPort + '/file/' + fileToken;
+      let blob;
+      try {
+        const resp = await fetch(url);
+        if (!resp.ok) {
+          throw new Error('file host returned HTTP ' + resp.status +
+            (resp.status === 410 ? ' (file grant expired or already used — retry)' : ''));
+        }
+        blob = await resp.blob();
+      } catch (e) {
+        // Distinguish an unreachable host from an HTTP error.
+        const m = String(e?.message || e);
+        if (/HTTP \d/.test(m)) throw new Error('drag_drop_file: ' + m);
+        throw new Error('drag_drop_file: could not reach the loopback file host at ' + url + ' (' + m + ')');
+      }
+      items = [{ blob, name: fileName || 'file', type: mimeType || 'application/octet-stream', size }];
+    }
+
+    // 3. Tag the resolved element so the MAIN-world script finds exactly it
+    //    (the selector may name a wrapper that inputOnly walked past).
+    const mark = 'd' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+    target.setAttribute('data-turbo-drop-target', mark);
+    try {
+      const r = await runDropInPage('[data-turbo-drop-target="' + mark + '"]', items);
+      r.selector = selector;
+      if (inputOnly) {
+        r.name = target.name || null;
+        r.multiple = !!target.multiple;
+      }
+      return r;
+    } finally {
+      target.removeAttribute('data-turbo-drop-target');
+    }
   }
 
   // __turboPerformDrop is the page-realm drop logic. It is defined here so
@@ -2354,13 +2634,19 @@
   // CDP-free §3.5 path) versus a drop zone (dispatches the real browser
   // dragenter/dragover/drop choreography), and returns which path ran plus a
   // best-effort "did the widget react" observation.
-  async function __turboPerformDrop(el, blob, fileName, mimeType) {
-    const file = new File([blob], fileName || 'file', {
-      type: mimeType || 'application/octet-stream',
-      lastModified: Date.now(),
-    });
+  async function __turboPerformDrop(el, blobOrItems, fileName, mimeType) {
+    // Either (el, blob, name, type) for one file, or (el, [{blob, name, type}])
+    // for several.
+    const items = Array.isArray(blobOrItems)
+      ? blobOrItems
+      : [{ blob: blobOrItems, name: fileName, type: mimeType }];
     const dt = new DataTransfer();
-    dt.items.add(file); // dt.files is now [file]
+    for (const it of items) {
+      dt.items.add(new File([it.blob], it.name || 'file', {
+        type: it.type || 'application/octet-stream',
+        lastModified: Date.now(),
+      }));
+    }
 
     // Best-effort reaction probe: watch the target subtree for any DOM
     // mutation in a short window. Uploads are often async/silent, so a
@@ -2425,8 +2711,9 @@
   }
 
   // runDropInPage injects a MAIN-world <script> that runs __turboPerformDrop,
-  // transfers the Blob to it via window.postMessage, and resolves with the
-  // script's result.
+  // transfers the Blobs to it via window.postMessage, and resolves with the
+  // script's result. `items` is [{blob, name, type, size}]; the legacy
+  // (selector, blob, fileName, mimeType, size) form is still accepted.
   //
   // The isolated world and the MAIN world have *separate* `window` objects,
   // so the Blob cannot be passed via a shared global — it is sent over
@@ -2434,7 +2721,11 @@
   // the injected script awaits its arrival before dispatching. The script is
   // injected first (it installs its Blob listener synchronously) and the
   // Blob posted after, so the message is guaranteed to be heard.
-  function runDropInPage(selector, blob, fileName, mimeType, size) {
+  function runDropInPage(selector, itemsOrBlob, fileName, mimeType, size) {
+    const items = Array.isArray(itemsOrBlob)
+      ? itemsOrBlob
+      : [{ blob: itemsOrBlob, name: fileName || 'file', type: mimeType || 'application/octet-stream', size }];
+    const describe = (it) => ({ name: it.name, size: it.size, type: it.type });
     return new Promise((resolve, reject) => {
       const cbName  = '__turbo_drop_cb_'  + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
       const blobMsg = '__turbo_drop_blob_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
@@ -2448,14 +2739,16 @@
         if (event.data.error) { reject(new Error(event.data.error)); return; }
         const r = event.data.result || {};
         if (r.error) { reject(new Error(r.error)); return; }
-        resolve({
+        const out = {
           dropped: true,
           selector,
           method: r.method,
-          file: { name: fileName, size, type: mimeType },
+          file: describe(items[0]),
           events_dispatched: r.events_dispatched || [],
           warnings: r.warnings || [],
-        });
+        };
+        if (items.length > 1) out.files = items.map(describe);
+        resolve(out);
       }
       window.addEventListener('message', listener);
 
@@ -2468,23 +2761,23 @@
         (async function() {
           const performDrop = ${__turboPerformDrop.toString()};
           try {
-            const blob = await new Promise((res, rej) => {
+            const items = await new Promise((res, rej) => {
               const to = setTimeout(() => {
                 window.removeEventListener('message', h);
-                rej(new Error('file blob was not delivered to the page'));
+                rej(new Error('file blobs were not delivered to the page'));
               }, 5000);
               function h(ev) {
                 if (ev.data && ev.data.type === ${JSON.stringify(blobMsg)}) {
                   clearTimeout(to);
                   window.removeEventListener('message', h);
-                  res(ev.data.blob);
+                  res(ev.data.items);
                 }
               }
               window.addEventListener('message', h);
             });
             const el = document.querySelector(${JSON.stringify(selector)});
             if (!el) throw new Error('target element disappeared before drop: ' + ${JSON.stringify(selector)});
-            const __r = await performDrop(el, blob, ${JSON.stringify(fileName || 'file')}, ${JSON.stringify(mimeType || 'application/octet-stream')});
+            const __r = await performDrop(el, items);
             window.postMessage({ type: ${JSON.stringify(cbName)}, result: __r }, '*');
           } catch (e) {
             window.postMessage({ type: ${JSON.stringify(cbName)}, error: e.message }, '*');
@@ -2494,8 +2787,8 @@
       (document.head || document.documentElement).appendChild(script);
       script.remove();
 
-      // Hand the Blob to the page realm (structured clone).
-      window.postMessage({ type: blobMsg, blob }, '*');
+      // Hand the Blobs to the page realm (structured clone).
+      window.postMessage({ type: blobMsg, items: items.map(it => ({ blob: it.blob, name: it.name, type: it.type })) }, '*');
 
       // Timeout guard: blob-wait + 1.5s reaction window + injection overhead.
       setTimeout(() => {

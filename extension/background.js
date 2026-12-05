@@ -818,7 +818,7 @@ async function explainError(e, params, action) {
   }
   if (tab.discarded) {
     return hint('this tab is unloaded (the browser discarded it, or has not loaded it since startup), so there is no page to act on. ' +
-      'Call wake_tab with this tabId, then retry the same call. wake_tab does not bring the tab forward.');
+      'Call wake_tab with this tabId, then retry the same call. wake_tab does not bring the tab forward unless you pass bringToFront:true.');
   }
   if (UNSCRIPTABLE_URL.test(tab.url || '')) {
     return hint(`this tab shows ${tab.url}, a browser-internal page that no extension can read or drive. ` +
@@ -995,10 +995,17 @@ async function tabGroupsById() {
 // unload idle tabs, and tabs restored at startup are not loaded until first
 // shown; either way the tab has no document, so every page command fails on
 // it. Reloading loads it in place: focus and window order are left alone.
-async function wakeTab(tabId, timeoutMs) {
+// With bringToFront it also activates the tab and focuses its window (the user
+// sees it change); showing a tab also starts loading it, so do that first.
+async function wakeTab(tabId, timeoutMs, bringToFront = false) {
   const deadline = Date.now() + (timeoutMs || WAKE_TAB_TIMEOUT_MS);
   let tab = await chrome.tabs.get(tabId);
   const wasDiscarded = !!tab.discarded;
+  if (bringToFront) {
+    await chrome.tabs.update(tabId, { active: true });
+    if (tab.windowId != null) await chrome.windows.update(tab.windowId, { focused: true });
+    tab = await chrome.tabs.get(tabId);
+  }
   if (wasDiscarded) {
     await chrome.tabs.reload(tabId);
     const nudgeAt = Date.now() + WAKE_TAB_NUDGE_MS;
@@ -1019,6 +1026,7 @@ async function wakeTab(tabId, timeoutMs) {
     tab = await chrome.tabs.get(tabId);
   }
   const info = { ...tabInfo(tab), wasDiscarded, loaded: !tab.discarded && tab.status === 'complete' };
+  if (bringToFront) info.broughtToFront = true;
   // Loaded is not the same as scriptable: browser pages, the add-on store and
   // PDF viewers load fine but refuse content scripts.
   info.interactive = false;
@@ -1077,7 +1085,7 @@ async function ensureContentScript(tabId) {
 const FRAME_LOCAL_ACTIONS = new Set([
   'extract_text', 'find_text', 'inspect', 'get_interactive_map', 'query_elements',
   'click', 'type_text', 'fill_input', 'scroll', 'scroll_into_view', 'get_html', 'get_page_structure',
-  'read_form', 'extract_table', 'page_fetch', 'wait_check',
+  'read_form', 'extract_table', 'page_fetch', 'wait_check', 'drag_drop_file',
 ]);
 
 // Actions that legitimately receive a `frame` param but resolve it themselves in
@@ -1097,6 +1105,38 @@ chrome.runtime.onMessage.addListener((msg, sender) => {
     resolve(sender.frameId);
   }
   // No response needed; other listeners (the action dispatch) handle their own.
+});
+
+// capture_page inlineResources: a content script asks the background to fetch
+// a cross-origin subresource that the page's CORS rules refused it. Only http(s)
+// GETs, only from this extension's own content scripts in a tab, and capped at
+// maxBytes (the content script's per-file cap, hard-limited here too). The
+// response is base64 because runtime messaging is JSON in Chrome.
+const CAPTURE_FETCH_HARD_MAX = 40 * 1024 * 1024;
+
+async function captureFetch(url, maxBytes) {
+  let u;
+  try { u = new URL(url); } catch { throw new Error('bad url'); }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error('only http(s) URLs');
+  const cap = Math.max(1, Math.min(Number(maxBytes) || CAPTURE_FETCH_HARD_MAX, CAPTURE_FETCH_HARD_MAX));
+  const resp = await fetch(u.href, { credentials: 'include' });
+  if (!resp.ok) throw new Error('HTTP ' + resp.status);
+  const len = Number(resp.headers?.get?.('content-length')) || 0;
+  if (len > cap) return { tooLarge: true, size: len };
+  const buf = await resp.arrayBuffer();
+  if (buf.byteLength > cap) return { tooLarge: true, size: buf.byteLength };
+  return { b64: arrayBufferToBase64(buf), contentType: resp.headers?.get?.('content-type') || '', size: buf.byteLength };
+}
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (!msg || msg.action !== '__capture_fetch') return false;
+  if (!sender?.tab || (sender.id && sender.id !== chrome.runtime.id)) {
+    sendResponse({ error: 'not allowed' });
+    return false;
+  }
+  captureFetch(msg.url, msg.maxBytes)
+    .then(sendResponse, (e) => sendResponse({ error: String(e?.message || e) }));
+  return true; // async response
 });
 
 // locateChildFrame asks the parent frame to find the <iframe> matching one
@@ -1594,27 +1634,69 @@ async function cdpScroll(tabId, x = 600, y = 400, deltaX = 0, deltaY = 600, sele
 // The selector may target the input directly or a wrapping label/button
 // that contains the input as a descendant — we auto-walk in that case.
 
-async function setInputFiles(tabId, selector, files) {
+async function setInputFiles(tabId, selector, files, frame, fallback) {
   if (!selector || typeof selector !== 'string') throw new Error('selector is required');
   if (!Array.isArray(files) || files.length === 0) throw new Error('files must be a non-empty array');
+  const framePath = typeof frame === 'string' ? frame.trim() : '';
+  const canFallback = !!(fallback && fallback.fileHostPort && Array.isArray(fallback.fileGrants) && fallback.fileGrants.length);
 
-  const tid = await ensureDebugger(tabId);
+  let tid;
+  try {
+    tid = await ensureDebugger(tabId);
+  } catch (e) {
+    // No chrome.debugger (Firefox/Zen without BiDi): attach the bytes through
+    // the content script instead, when the server sent file grants for that.
+    if (canFallback && /chrome\.debugger is not available/.test(String(e?.message || e))) {
+      return await setInputFilesViaContent(tabId, selector, framePath, files, fallback, 'chrome.debugger is not available in this browser');
+    }
+    throw e;
+  }
 
   // Resolve selector → file input element. We accept a wrapper (label,
   // button, container div) and walk to the nearest descendant
   // input[type=file]; this is how upload widgets are typically built.
+  // With a framePath, each ">"-separated hop is walked through
+  // contentDocument first. That reaches same-origin (same-process) frames,
+  // which is where CDP's top-target Runtime.evaluate can see; a cross-origin
+  // hop has no contentDocument and is reported with a marker so we can fall
+  // back to the content script running inside that frame.
+  // tagName (not instanceof) so an input from an iframe's realm still counts.
+  const segments = framePath ? framePath.split('>').map(s => s.trim()).filter(Boolean) : [];
   const expr = `(() => {
-    let el = document.querySelector(${JSON.stringify(selector)});
+    let doc = document;
+    for (const seg of ${JSON.stringify(segments)}) {
+      const f = doc.querySelector(seg);
+      if (!f) throw new Error('__tw_frame_missing:' + seg);
+      let d = null;
+      try { d = f.contentDocument; } catch (_) {}
+      if (!d) throw new Error('__tw_frame_xorigin:' + seg);
+      doc = d;
+    }
+    let el = doc.querySelector(${JSON.stringify(selector)});
     if (!el) return null;
-    if (!(el instanceof HTMLInputElement) || el.type !== 'file') {
+    if (!(el.tagName === 'INPUT' && el.type === 'file')) {
       const inner = el.querySelector && el.querySelector('input[type=file]');
       if (inner) el = inner;
     }
     return el;
   })()`;
   const evalRes = await cdpSend(tid, 'Runtime.evaluate', { expression: expr, returnByValue: false });
+  if (evalRes?.exceptionDetails) {
+    const desc = String(evalRes.exceptionDetails.exception?.description || evalRes.exceptionDetails.text || '');
+    const missing = desc.match(/__tw_frame_missing:([^\n]*)/);
+    if (missing) throw new Error(`frame "${missing[1]}" not found (framePath ${JSON.stringify(framePath)}); discover frames with list_frames`);
+    const xorigin = desc.match(/__tw_frame_xorigin:([^\n]*)/);
+    if (xorigin) {
+      if (canFallback) {
+        return await setInputFilesViaContent(tid, selector, framePath, files, fallback, `frame "${xorigin[1]}" is cross-origin, so CDP cannot reach it from the top document`);
+      }
+      throw new Error(`frame "${xorigin[1]}" is cross-origin and CDP cannot reach it from the top document; ` +
+        'retry with smaller files (the content-script fallback carries at most the server\'s byte cap), or use drag_drop_file with the same frame');
+    }
+    throw new Error(`set_input_files: could not resolve ${JSON.stringify(selector)}: ${desc.split('\n')[0]}`);
+  }
   if (!evalRes?.result?.objectId || evalRes.result.subtype === 'null') {
-    throw new Error(`No <input type=file> resolved from selector ${JSON.stringify(selector)}`);
+    throw new Error(`No <input type=file> resolved from selector ${JSON.stringify(selector)}` + (framePath ? ` in frame "${framePath}"` : ''));
   }
   const objectId = evalRes.result.objectId;
 
@@ -1634,12 +1716,90 @@ async function setInputFiles(tabId, selector, files) {
     }
 
     await cdpSend(tid, 'DOM.setFileInputFiles', { objectId, files });
-    return { attached: files.length, multiple: !!v.multiple, name: v.name };
+    const out = { attached: files.length, multiple: !!v.multiple, name: v.name };
+    if (framePath) out.frame = framePath;
+    return out;
   } finally {
     // Release the JS handle so the page can GC the reference. Errors
     // here are non-fatal (object may already be gone).
     cdpSend(tid, 'Runtime.releaseObject', { objectId }).catch(() => {});
   }
+}
+
+// setInputFilesViaContent is set_input_files' non-CDP path: the background
+// fetches the bytes from the loopback file host and hands them to the
+// content script of the target frame, which assigns input.files. The change
+// event is untrusted, so the result says which path ran.
+async function setInputFilesViaContent(tabId, selector, framePath, files, fallback, reason) {
+  const payload = await fetchFileGrants(fallback.fileHostPort, fallback.fileGrants);
+  const params = { selector, files: payload, inputOnly: true };
+  if (framePath) params.frame = framePath;
+  const r = await toContent(tabId, 'drag_drop_file', params);
+  const out = {
+    attached: payload.length,
+    method: 'content-script input.files',
+    name: r?.name ?? null,
+    multiple: !!r?.multiple,
+    note: `${reason}; attached through the extension instead (the change event is untrusted)`,
+  };
+  if (framePath) out.frame = framePath;
+  if (r?.warnings?.length) out.warnings = r.warnings;
+  return out;
+}
+
+// --- File bytes from the loopback file host ---
+// The background (not the page) fetches each single-use grant, so neither the
+// page's CSP nor its mixed-content / private-network rules can block it: an
+// HTTPS page can't reach http://127.0.0.1, but the extension can. The bytes go
+// to the content script as base64 (runtime messaging is JSON in Chrome).
+function arrayBufferToBase64(buf) {
+  const bytes = new Uint8Array(buf);
+  let binary = '';
+  const CHUNK = 0x8000;
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+  }
+  return btoa(binary);
+}
+
+async function fetchFileGrants(port, grants) {
+  if (!port) throw new Error('file host port missing');
+  if (!Array.isArray(grants) || grants.length === 0) throw new Error('no file grants to fetch');
+  const out = [];
+  for (const g of grants) {
+    const url = 'http://127.0.0.1:' + port + '/file/' + g.fileToken;
+    let resp;
+    try {
+      resp = await fetch(url);
+    } catch (e) {
+      throw new Error(`could not reach the loopback file host on 127.0.0.1:${port} (${e?.message || e})`);
+    }
+    if (!resp.ok) {
+      throw new Error(`file host returned HTTP ${resp.status} for ${g.fileName || 'file'}` +
+        (resp.status === 410 ? ' (file grant expired or already used — retry)' : ''));
+    }
+    const buf = await resp.arrayBuffer();
+    out.push({
+      name: g.fileName || 'file',
+      mimeType: g.mimeType || 'application/octet-stream',
+      size: buf.byteLength,
+      b64: arrayBufferToBase64(buf),
+    });
+  }
+  return out;
+}
+
+// dragDropFile (background half): fetch the granted bytes here, then route the
+// drop to the content script of the target frame. Accepts the multi-file
+// `fileGrants` array, or the single-file fields older servers send.
+async function dragDropFile(params) {
+  const grants = Array.isArray(params.fileGrants) && params.fileGrants.length
+    ? params.fileGrants
+    : [{ fileName: params.fileName, mimeType: params.mimeType, size: params.size, fileToken: params.fileToken }];
+  const files = await fetchFileGrants(params.fileHostPort, grants);
+  const fwd = { selector: params.selector, files };
+  if (params.frame) fwd.frame = params.frame;
+  return await toContent(params.tabId, 'drag_drop_file', fwd);
 }
 
 // --- File chooser interception (Page.setInterceptFileChooserDialog) ---
@@ -2242,7 +2402,7 @@ async function dispatch(action, params) {
       return await ungroupTabs(params);
 
     case 'wake_tab':
-      return await wakeTab(params.tabId, params.timeoutMs);
+      return await wakeTab(params.tabId, params.timeoutMs, !!params.bringToFront);
 
     case 'tab_url': {
       // The server's expectUrl guard (turboweb-ai5.12): where is this tab now?
@@ -2318,24 +2478,18 @@ async function dispatch(action, params) {
       return await cdpScroll(params.tabId, params.x, params.y, params.deltaX, params.deltaY, params.selector, params.frame);
 
     case 'set_input_files':
-      return await setInputFiles(params.tabId, params.selector, params.files);
+      return await setInputFiles(params.tabId, params.selector, params.files, params.frame,
+        params.fileHostPort ? { fileHostPort: params.fileHostPort, fileGrants: params.fileGrants } : null);
 
     case 'intercept_file_chooser':
       return await interceptFileChooser(params.tabId, !!params.enable, params.files);
 
     // Non-CDP file upload: routed to the content script (NOT chrome.debugger),
-    // so it works when CDP is unavailable and in Firefox. The bytes are
-    // fetched by the content script from the loopback file host; only the
-    // token + metadata travel through here.
+    // so it works when CDP is unavailable and in Firefox. The background
+    // fetches the bytes from the loopback file host and passes them to the
+    // content script of the target frame (see dragDropFile).
     case 'drag_drop_file':
-      return await toContent(params.tabId, 'drag_drop_file', {
-        selector: params.selector,
-        fileName: params.fileName,
-        mimeType: params.mimeType,
-        size: params.size,
-        fileToken: params.fileToken,
-        fileHostPort: params.fileHostPort,
-      });
+      return await dragDropFile(params);
 
     // --- Content-script commands ---
     case 'extract_text':
@@ -2440,7 +2594,13 @@ async function dispatch(action, params) {
       });
 
     case 'capture_page':
-      return await toContent(params.tabId, 'capture_page', { scroll: params.scroll });
+      return await toContent(params.tabId, 'capture_page', {
+        scroll: params.scroll,
+        inlineResources: !!params.inlineResources,
+        stripScripts: !!params.stripScripts,
+        maxResourceBytes: params.maxResourceBytes,
+        maxTotalBytes: params.maxTotalBytes,
+      });
 
     case 'get_page_structure':
       return await toContent(params.tabId, 'get_page_structure', {
