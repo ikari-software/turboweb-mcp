@@ -78,7 +78,7 @@ func TestPageFetch_ForwardsDataOnly(t *testing.T) {
 	}, func() {
 		res, text := callPageFetch(t, map[string]any{
 			"tabId": 3.0, "intent": "fetching", "url": "/Quote/GetDeliveryDays/",
-			"formFrom": map[string]any{"selector": "#orderForm", "overrides": map[string]any{"qty": "10"}},
+			"formFrom":  map[string]any{"selector": "#orderForm", "overrides": map[string]any{"qty": "10"}},
 			"_internal": true,
 		})
 		if res.IsError {

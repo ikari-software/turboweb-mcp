@@ -50,3 +50,21 @@ func TestHandleDialogs_ReadOnlyWithoutMode(t *testing.T) {
 		}
 	})
 }
+
+func TestHandleDialogs_ValidatesRespondAndAutoDismiss(t *testing.T) {
+	for _, tc := range []struct {
+		args map[string]any
+		want string
+	}{
+		{map[string]any{"tabId": 1.0, "respond": "ok"}, "respond must be"},
+		{map[string]any{"tabId": 1.0, "autoDismissMs": 10.0}, "autoDismissMs"},
+		{map[string]any{"tabId": 1.0, "autoDismissMs": 3600000.0}, "autoDismissMs"},
+	} {
+		res, _ := handleHandleDialogs(context.Background(), mcp.CallToolRequest{
+			Params: mcp.CallToolParams{Arguments: tc.args},
+		})
+		if !res.IsError || !strings.Contains(extractText(t, res), tc.want) {
+			t.Errorf("%v: want error containing %q, got %s", tc.args, tc.want, extractText(t, res))
+		}
+	}
+}
