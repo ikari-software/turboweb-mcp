@@ -1445,52 +1445,97 @@
   }
 
   // --- Drag-and-drop file upload (non-CDP fallback) ----------------------
-  // Synthesizes a real File and drops it on a drop zone, or assigns it to an
-  // <input type=file>. This never touches chrome.debugger, so it works when
+  // Synthesizes real Files and drops them on a drop zone, or assigns them to
+  // an <input type=file>. This never touches chrome.debugger, so it works when
   // CDP is unavailable and in Firefox.
   //
-  // The file bytes are fetched here, in the content script's isolated world,
-  // which is NOT subject to the page's CSP connect-src — so a strict page
-  // CSP can't block the loopback fetch. The Blob is then handed to a
-  // MAIN-world script (via injectScript / window.postMessage) so that the
-  // File/DataTransfer/DragEvent are constructed in the page's own JS realm —
-  // framework `instanceof File` checks and React's nativeEvent reads then
-  // pass. See design/drag_drop_file.md §3.3.
-  async function dragDropFile({ selector, fileName, mimeType, size, fileToken, fileHostPort }) {
+  // The bytes normally arrive in `files` ([{name, mimeType, size, b64}]),
+  // fetched from the loopback file host by the BACKGROUND script: a page
+  // fetch from an HTTPS page to http://127.0.0.1 can be refused (private
+  // network / mixed content rules), the extension's own fetch cannot. The
+  // legacy {fileToken, fileHostPort} form (an older background script) still
+  // fetches here. The Blobs are then handed to a MAIN-world script (via
+  // runDropInPage / window.postMessage) so that the File/DataTransfer/
+  // DragEvent are constructed in the page's own JS realm — framework
+  // `instanceof File` checks and React's nativeEvent reads then pass. See
+  // design/drag_drop_file.md §3.3.
+  //
+  // inputOnly (set_input_files' fallback): walk a wrapper to its descendant
+  // <input type=file>, skip the visible-size check (file inputs are usually
+  // hidden), and refuse anything that is not a file input.
+  function b64ToBlob(b64, type) {
+    const bin = atob(b64 || '');
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new Blob([bytes], { type: type || 'application/octet-stream' });
+  }
+
+  async function dragDropFile({ selector, files, inputOnly, fileName, mimeType, size, fileToken, fileHostPort }) {
     if (!selector) throw new Error('selector is required');
 
-    // 1. Resolve + sanity-check the target before fetching anything.
-    const target = document.querySelector(selector);
+    // 1. Resolve + sanity-check the target before touching any bytes.
+    let target = document.querySelector(selector);
     if (!target) throw new Error('No element matches selector: ' + selector);
-    const rect = target.getBoundingClientRect();
-    if (rect.width < 1 && rect.height < 1) {
-      throw new Error('Target element has a zero-size bounding box: ' + selector +
-        ' (an invisible element is almost certainly the wrong drop target)');
-    }
-
-    // 2. Fetch the file bytes from the loopback file host. Done here in the
-    //    isolated world so the page's CSP can't block it. A single-use
-    //    token gates the endpoint server-side.
-    const url = 'http://127.0.0.1:' + fileHostPort + '/file/' + fileToken;
-    let blob;
-    try {
-      const resp = await fetch(url);
-      if (!resp.ok) {
-        throw new Error('file host returned HTTP ' + resp.status +
-          (resp.status === 410 ? ' (file grant expired or already used — retry)' : ''));
+    if (inputOnly) {
+      if (!(target.tagName === 'INPUT' && target.type === 'file')) {
+        const inner = target.querySelector && target.querySelector('input[type=file]');
+        if (!inner) throw new Error('No <input type=file> resolved from selector ' + JSON.stringify(selector));
+        target = inner;
       }
-      blob = await resp.blob();
-    } catch (e) {
-      // Distinguish an unreachable host from an HTTP error.
-      const m = String(e?.message || e);
-      if (/HTTP \d/.test(m)) throw new Error('drag_drop_file: ' + m);
-      throw new Error('drag_drop_file: could not reach the loopback file host at ' + url + ' (' + m + ')');
+      const n = Array.isArray(files) ? files.length : 1;
+      if (!target.multiple && n > 1) throw new Error("Input is not 'multiple' but " + n + ' files were provided');
+    } else {
+      const rect = target.getBoundingClientRect();
+      if (rect.width < 1 && rect.height < 1) {
+        throw new Error('Target element has a zero-size bounding box: ' + selector +
+          ' (an invisible element is almost certainly the wrong drop target)');
+      }
     }
 
-    // 3. Hand the Blob to a MAIN-world script which builds the File +
-    //    DataTransfer in the page realm and dispatches the drop. Blobs
-    //    structured-clone cleanly across the postMessage realm boundary.
-    return await runDropInPage(selector, blob, fileName, mimeType, size);
+    // 2. Materialise the Blobs.
+    let items;
+    if (Array.isArray(files) && files.length) {
+      items = files.map(f => ({
+        blob: b64ToBlob(f.b64, f.mimeType),
+        name: f.name || 'file',
+        type: f.mimeType || 'application/octet-stream',
+        size: f.size,
+      }));
+    } else {
+      // Legacy: fetch the single grant from the page's isolated world.
+      const url = 'http://127.0.0.1:' + fileHostPort + '/file/' + fileToken;
+      let blob;
+      try {
+        const resp = await fetch(url);
+        if (!resp.ok) {
+          throw new Error('file host returned HTTP ' + resp.status +
+            (resp.status === 410 ? ' (file grant expired or already used — retry)' : ''));
+        }
+        blob = await resp.blob();
+      } catch (e) {
+        // Distinguish an unreachable host from an HTTP error.
+        const m = String(e?.message || e);
+        if (/HTTP \d/.test(m)) throw new Error('drag_drop_file: ' + m);
+        throw new Error('drag_drop_file: could not reach the loopback file host at ' + url + ' (' + m + ')');
+      }
+      items = [{ blob, name: fileName || 'file', type: mimeType || 'application/octet-stream', size }];
+    }
+
+    // 3. Tag the resolved element so the MAIN-world script finds exactly it
+    //    (the selector may name a wrapper that inputOnly walked past).
+    const mark = 'd' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+    target.setAttribute('data-turbo-drop-target', mark);
+    try {
+      const r = await runDropInPage('[data-turbo-drop-target="' + mark + '"]', items);
+      r.selector = selector;
+      if (inputOnly) {
+        r.name = target.name || null;
+        r.multiple = !!target.multiple;
+      }
+      return r;
+    } finally {
+      target.removeAttribute('data-turbo-drop-target');
+    }
   }
 
   // __turboPerformDrop is the page-realm drop logic. It is defined here so
@@ -1505,13 +1550,19 @@
   // CDP-free §3.5 path) versus a drop zone (dispatches the real browser
   // dragenter/dragover/drop choreography), and returns which path ran plus a
   // best-effort "did the widget react" observation.
-  async function __turboPerformDrop(el, blob, fileName, mimeType) {
-    const file = new File([blob], fileName || 'file', {
-      type: mimeType || 'application/octet-stream',
-      lastModified: Date.now(),
-    });
+  async function __turboPerformDrop(el, blobOrItems, fileName, mimeType) {
+    // Either (el, blob, name, type) for one file, or (el, [{blob, name, type}])
+    // for several.
+    const items = Array.isArray(blobOrItems)
+      ? blobOrItems
+      : [{ blob: blobOrItems, name: fileName, type: mimeType }];
     const dt = new DataTransfer();
-    dt.items.add(file); // dt.files is now [file]
+    for (const it of items) {
+      dt.items.add(new File([it.blob], it.name || 'file', {
+        type: it.type || 'application/octet-stream',
+        lastModified: Date.now(),
+      }));
+    }
 
     // Best-effort reaction probe: watch the target subtree for any DOM
     // mutation in a short window. Uploads are often async/silent, so a
@@ -1576,8 +1627,9 @@
   }
 
   // runDropInPage injects a MAIN-world <script> that runs __turboPerformDrop,
-  // transfers the Blob to it via window.postMessage, and resolves with the
-  // script's result.
+  // transfers the Blobs to it via window.postMessage, and resolves with the
+  // script's result. `items` is [{blob, name, type, size}]; the legacy
+  // (selector, blob, fileName, mimeType, size) form is still accepted.
   //
   // The isolated world and the MAIN world have *separate* `window` objects,
   // so the Blob cannot be passed via a shared global — it is sent over
@@ -1585,7 +1637,11 @@
   // the injected script awaits its arrival before dispatching. The script is
   // injected first (it installs its Blob listener synchronously) and the
   // Blob posted after, so the message is guaranteed to be heard.
-  function runDropInPage(selector, blob, fileName, mimeType, size) {
+  function runDropInPage(selector, itemsOrBlob, fileName, mimeType, size) {
+    const items = Array.isArray(itemsOrBlob)
+      ? itemsOrBlob
+      : [{ blob: itemsOrBlob, name: fileName || 'file', type: mimeType || 'application/octet-stream', size }];
+    const describe = (it) => ({ name: it.name, size: it.size, type: it.type });
     return new Promise((resolve, reject) => {
       const cbName  = '__turbo_drop_cb_'  + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
       const blobMsg = '__turbo_drop_blob_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
@@ -1599,14 +1655,16 @@
         if (event.data.error) { reject(new Error(event.data.error)); return; }
         const r = event.data.result || {};
         if (r.error) { reject(new Error(r.error)); return; }
-        resolve({
+        const out = {
           dropped: true,
           selector,
           method: r.method,
-          file: { name: fileName, size, type: mimeType },
+          file: describe(items[0]),
           events_dispatched: r.events_dispatched || [],
           warnings: r.warnings || [],
-        });
+        };
+        if (items.length > 1) out.files = items.map(describe);
+        resolve(out);
       }
       window.addEventListener('message', listener);
 
@@ -1619,23 +1677,23 @@
         (async function() {
           const performDrop = ${__turboPerformDrop.toString()};
           try {
-            const blob = await new Promise((res, rej) => {
+            const items = await new Promise((res, rej) => {
               const to = setTimeout(() => {
                 window.removeEventListener('message', h);
-                rej(new Error('file blob was not delivered to the page'));
+                rej(new Error('file blobs were not delivered to the page'));
               }, 5000);
               function h(ev) {
                 if (ev.data && ev.data.type === ${JSON.stringify(blobMsg)}) {
                   clearTimeout(to);
                   window.removeEventListener('message', h);
-                  res(ev.data.blob);
+                  res(ev.data.items);
                 }
               }
               window.addEventListener('message', h);
             });
             const el = document.querySelector(${JSON.stringify(selector)});
             if (!el) throw new Error('target element disappeared before drop: ' + ${JSON.stringify(selector)});
-            const __r = await performDrop(el, blob, ${JSON.stringify(fileName || 'file')}, ${JSON.stringify(mimeType || 'application/octet-stream')});
+            const __r = await performDrop(el, items);
             window.postMessage({ type: ${JSON.stringify(cbName)}, result: __r }, '*');
           } catch (e) {
             window.postMessage({ type: ${JSON.stringify(cbName)}, error: e.message }, '*');
@@ -1645,8 +1703,8 @@
       (document.head || document.documentElement).appendChild(script);
       script.remove();
 
-      // Hand the Blob to the page realm (structured clone).
-      window.postMessage({ type: blobMsg, blob }, '*');
+      // Hand the Blobs to the page realm (structured clone).
+      window.postMessage({ type: blobMsg, items: items.map(it => ({ blob: it.blob, name: it.name, type: it.type })) }, '*');
 
       // Timeout guard: blob-wait + 1.5s reaction window + injection overhead.
       setTimeout(() => {

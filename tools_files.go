@@ -19,13 +19,18 @@ func registerFileTools(s *server.MCPServer) {
 				"Attach files to an <input type=file> via CDP DOM.setFileInputFiles. "+
 					"Works on hidden/styled inputs and triggers the change event as if the user picked. "+
 					"Paths must be absolute on the MCP server host; ~ is expanded; symlinks are resolved. "+
-					"If the selector matches a wrapper/label, we walk to the nearest descendant input[type=file].",
+					"If the selector matches a wrapper/label, we walk to the nearest descendant input[type=file]. "+
+					"Pass `frame` when the input lives in an iframe (e.g. an upload dialog). A same-origin frame "+
+					"keeps the trusted CDP path; for a cross-origin frame, or a browser without chrome.debugger, "+
+					"the extension attaches the bytes from inside the frame instead (untrusted change event; "+
+					"files up to 32 MB in total).",
 			),
 			mcp.WithString("selector", mcp.Required(), mcp.Description("CSS selector of the file input (or its visible label/wrapper)")),
 			mcp.WithArray("files", mcp.Required(),
 				mcp.Description("Absolute filesystem paths on the MCP server host. Relative paths are rejected. ~/foo is expanded."),
 				mcp.Items(map[string]any{"type": "string"}),
 			),
+			frameOpt(),
 			tabIDParam(),
 		),
 		handleSetInputFiles,
@@ -57,14 +62,21 @@ func registerFileTools(s *server.MCPServer) {
 					"or when CDP/chrome.debugger is unavailable (DevTools open, Firefox, policy-blocked). "+
 					"Synthesizes a real File in the page and dispatches dragenter/dragover/drop carrying it. "+
 					"If the target resolves to an <input type=file> it assigns input.files directly instead. "+
-					"Some frameworks that gate on event.isTrusted will ignore this — prefer set_input_files when a file input exists.",
+					"Some frameworks that gate on event.isTrusted will ignore this — prefer set_input_files when a file input exists. "+
+					"The extension reads the bytes itself and hands them to the page, so HTTPS pages work; "+
+					"pass `frame` for a drop zone inside an iframe. Up to 32 MB in total.",
 			),
 			mcp.WithString("selector", mcp.Required(),
 				mcp.Description("CSS selector of the drop zone (the element with the drop handler, a wrapper, or an <input type=file>)")),
-			mcp.WithString("localFilePath", mcp.Required(),
-				mcp.Description("Absolute filesystem path on the MCP server host. Relative paths are rejected; ~/foo is expanded; symlinks are resolved.")),
+			mcp.WithString("localFilePath",
+				mcp.Description("Absolute filesystem path on the MCP server host. Relative paths are rejected; ~/foo is expanded; symlinks are resolved. Give this or `files`.")),
+			mcp.WithArray("files",
+				mcp.Description("Several absolute host paths dropped together in one DataTransfer (instead of localFilePath)."),
+				mcp.Items(map[string]any{"type": "string"}),
+			),
 			mcp.WithString("mimeType",
-				mcp.Description("Override the File MIME type. Default: sniffed from the file extension, falling back to application/octet-stream.")),
+				mcp.Description("Override the File MIME type (applies to every file). Default: sniffed from each file extension, falling back to application/octet-stream.")),
+			frameOpt(),
 			tabIDParam(),
 		),
 		handleDragDropFile,
@@ -146,6 +158,50 @@ func sniffMimeType(override, path string) string {
 	return "application/octet-stream"
 }
 
+// maxExtensionFileBytes caps the bytes that travel through the extension
+// (loopback fetch → base64 → runtime message to the content script). Chrome's
+// extension messaging tops out at 64 MiB of JSON and base64 adds a third, so
+// 32 MiB in total leaves headroom.
+const maxExtensionFileBytes = 32 << 20
+
+// fileGrantsFor mints one single-use loopback grant per path so the extension
+// can fetch the bytes itself. mimeOverride, when set, applies to every file.
+// Returns the grants as the extension expects them plus the bound port.
+func fileGrantsFor(paths []string, mimeOverride string) ([]map[string]any, int, error) {
+	var total int64
+	infos := make([]os.FileInfo, len(paths))
+	for i, p := range paths {
+		info, err := os.Stat(p)
+		if err != nil {
+			return nil, 0, err
+		}
+		infos[i] = info
+		total += info.Size()
+	}
+	if total > maxExtensionFileBytes {
+		return nil, 0, fmt.Errorf("files total %d bytes, over the %d-byte limit for passing bytes through the extension", total, maxExtensionFileBytes)
+	}
+	port, err := ensureFileHost()
+	if err != nil {
+		return nil, 0, err
+	}
+	grants := make([]map[string]any, 0, len(paths))
+	for i, p := range paths {
+		mt := sniffMimeType(mimeOverride, p)
+		token, err := fileHost.mintFileGrant(p, filepath.Base(p), mt, infos[i].Size())
+		if err != nil {
+			return nil, 0, err
+		}
+		grants = append(grants, map[string]any{
+			"fileName":  filepath.Base(p),
+			"mimeType":  mt,
+			"size":      infos[i].Size(),
+			"fileToken": token,
+		})
+	}
+	return grants, port, nil
+}
+
 func handleSetInputFiles(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	args := req.GetArguments()
 	selector := toString(args["selector"])
@@ -159,6 +215,13 @@ func handleSetInputFiles(_ context.Context, req mcp.CallToolRequest) (*mcp.CallT
 	fwd := rawArgs(args)
 	fwd["selector"] = selector
 	fwd["files"] = paths
+	// Grants for the extension's non-CDP path (cross-origin frame, or no
+	// chrome.debugger). Unused grants simply expire. Over the byte cap, or
+	// if the file host can't bind, the CDP path still works on its own.
+	if grants, port, gerr := fileGrantsFor(paths, ""); gerr == nil {
+		fwd["fileGrants"] = grants
+		fwd["fileHostPort"] = port
+	}
 	raw, err := send("set_input_files", fwd)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
@@ -188,51 +251,59 @@ func handleInterceptFileChooser(_ context.Context, req mcp.CallToolRequest) (*mc
 }
 
 // handleDragDropFile is the non-CDP file-upload fallback. It validates the
-// host path, mints a single-use token on the loopback file host, and lets
-// the content script fetch the bytes and synthesize a drop. The file bytes
-// never traverse the WS channel — only the small token/metadata JSON does.
+// host paths and mints a single-use token per file on the loopback file host.
+// The background script fetches the bytes with those tokens (the page never
+// talks to the loopback host, so an HTTPS page's private-network and
+// mixed-content rules don't apply) and hands them to the content script of
+// the target frame, which synthesizes the drop. The WS message carries only
+// tokens and metadata.
 func handleDragDropFile(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	args := req.GetArguments()
 	selector := toString(args["selector"])
 	if selector == "" {
 		return mcp.NewToolResultError("selector is required"), nil
 	}
+	var paths []string
 	rawPath := toString(args["localFilePath"])
-	absPath, info, err := resolveHostPath(rawPath, "localFilePath")
-	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+	if list, ok := args["files"].([]any); ok && len(list) > 0 {
+		if rawPath != "" {
+			return mcp.NewToolResultError("give localFilePath or files, not both"), nil
+		}
+		ps, err := resolveHostPaths(args["files"])
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		paths = ps
+	} else {
+		absPath, _, err := resolveHostPath(rawPath, "localFilePath")
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		paths = []string{absPath}
 	}
-	mimeType := sniffMimeType(toString(args["mimeType"]), absPath)
 
-	// Start the loopback file host (idempotent) and mint a one-shot grant
-	// for exactly this file.
-	port, err := ensureFileHost()
-	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
-	}
-	token, err := fileHost.mintFileGrant(absPath, filepath.Base(absPath), mimeType, info.Size())
+	grants, port, err := fileGrantsFor(paths, toString(args["mimeType"]))
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
-	// Forward only metadata + the token; the bytes flow over the separate
-	// :18323 HTTP channel. The token is intentionally not echoed into any
-	// intent/log surface.
+	// Forward only metadata + tokens. The tokens are intentionally not
+	// echoed into any intent/log surface.
 	fwd := rawArgs(args)
 	delete(fwd, "localFilePath")
+	delete(fwd, "files")
 	fwd["selector"] = selector
-	// The sniffed/overridden MIME type is forwarded below as fwd["mimeType"];
-	// drop the raw input arg of the same name so it cannot shadow it.
-	delete(fwd, "mimeType")
-	fwd["fileName"] = filepath.Base(absPath)
-	fwd["mimeType"] = mimeType
-	fwd["size"] = info.Size()
-	fwd["fileToken"] = token
+	fwd["fileGrants"] = grants
 	fwd["fileHostPort"] = port
+	// Single-file fields of the first grant, for an older extension that
+	// predates fileGrants. The sniffed/overridden MIME type replaces the raw
+	// input arg of the same name.
+	first := grants[0]
+	fwd["fileName"] = first["fileName"]
+	fwd["mimeType"] = first["mimeType"]
+	fwd["size"] = first["size"]
+	fwd["fileToken"] = first["fileToken"]
 
-	// A drag-drop fetches the file inside the page, which can outrun a
-	// click; pass a generous timeout (the default is already 30s, but be
-	// explicit since this tool is I/O-bound).
 	raw, err := send("drag_drop_file", fwd, 30000)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil

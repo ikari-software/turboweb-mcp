@@ -51,7 +51,7 @@ beforeAll(() => {
     'pingWS', 'handlePong', 'forceReconnect',
     'resolveTab', 'ensureContentScript', 'toContent', 'resolveFrameId',
     'ensureDebugger', 'cdpSend', 'cdpClick', 'cdpType', 'cdpKey', 'cdpScroll', 'humanGapMs', 'DEFAULT_TYPE_WPM',
-    'setInputFiles', 'interceptFileChooser',
+    'setInputFiles', 'interceptFileChooser', 'fetchFileGrants', 'dragDropFile', 'arrayBufferToBase64',
     'checkNative', 'resizeNative', 'resizeLocal', 'dataUrlToBlob', 'screenshot',
     'executeJsMain', 'adaptScript', 'dispatch', 'explainError', 'getSessionId',
     'ensureApproved', 'takeClient', 'settleApproval', 'handleApprovalMessage', 'approvals',
@@ -677,6 +677,139 @@ describe('setInputFiles', () => {
       else cb({});
     });
     await expect(api.setInputFiles(1, '#missing', ['/a.jpg'])).rejects.toThrow(/No <input type=file> resolved/);
+  });
+});
+
+// ============================================================
+// set_input_files / drag_drop_file in frames, bytes via the extension (turboweb-ai5.6)
+// ============================================================
+describe('file tools: frames and extension-fetched bytes', () => {
+  const fallback = { fileHostPort: 18323, fileGrants: [{ fileName: 'a.zip', mimeType: 'application/zip', size: 2, fileToken: 'tok1' }] };
+
+  function okFetch(bytes = [104, 105]) {
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: true, status: 200, arrayBuffer: async () => new Uint8Array(bytes).buffer,
+    });
+  }
+
+  // Content-script mock: answers ping, frame probes (frameId 6), and records
+  // the routed action.
+  function wireContent(reply = { dropped: true, method: 'input.files', name: 'gerber', multiple: false }) {
+    const sent = [];
+    chrome.tabs.sendMessage.mockImplementation((id, msg, opts, cb) => {
+      if (msg.action === 'ping') { if (cb) cb({ ok: true }); return; }
+      if (msg.action === '__locate_child_frame') {
+        chrome.runtime.onMessage._fire({ action: '__frame_probe_ack', nonce: msg.params.nonce }, { frameId: 6 });
+        if (cb) cb({ ok: true, origin: { x: 0, y: 0 } });
+        return;
+      }
+      sent.push({ msg, opts });
+      if (cb) cb(reply);
+    });
+    return sent;
+  }
+
+  it('arrayBufferToBase64 round-trips bytes', () => {
+    const b = new Uint8Array([0, 1, 254, 255]).buffer;
+    expect(api.arrayBufferToBase64(b)).toBe(Buffer.from([0, 1, 254, 255]).toString('base64'));
+  });
+
+  it('fetchFileGrants fetches each token from the background and returns base64', async () => {
+    okFetch();
+    const r = await api.fetchFileGrants(18323, fallback.fileGrants);
+    expect(globalThis.fetch).toHaveBeenCalledWith('http://127.0.0.1:18323/file/tok1');
+    expect(r).toEqual([{ name: 'a.zip', mimeType: 'application/zip', size: 2, b64: 'aGk=' }]);
+  });
+
+  it('fetchFileGrants explains an expired grant', async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue({ ok: false, status: 410 });
+    await expect(api.fetchFileGrants(18323, fallback.fileGrants)).rejects.toThrow(/HTTP 410.*expired/);
+  });
+
+  it('drag_drop_file sends bytes (not tokens) to the content script of the frame', async () => {
+    okFetch();
+    const sent = wireContent({ dropped: true });
+    await api.dispatch('drag_drop_file', {
+      tabId: 1, selector: '.dz', frame: '#dlg', fileHostPort: 18323,
+      fileGrants: [...fallback.fileGrants, { fileName: 'b.txt', mimeType: 'text/plain', size: 2, fileToken: 'tok2' }],
+    });
+    expect(sent).toHaveLength(1);
+    expect(sent[0].opts).toEqual({ frameId: 6 });
+    const p = sent[0].msg.params;
+    expect(p.files.map(f => f.name)).toEqual(['a.zip', 'b.txt']);
+    expect(p.files[0].b64).toBe('aGk=');
+    expect(p.fileToken).toBeUndefined();
+    expect(p.frame).toBeUndefined();
+    expect(p.__framePath).toBe('#dlg');
+  });
+
+  it('drag_drop_file accepts the single-file fields of an older server', async () => {
+    okFetch();
+    const sent = wireContent({ dropped: true });
+    await api.dispatch('drag_drop_file', {
+      tabId: 1, selector: '.dz', fileName: 'x.png', mimeType: 'image/png', size: 2, fileToken: 'old', fileHostPort: 18323,
+    });
+    expect(globalThis.fetch).toHaveBeenCalledWith('http://127.0.0.1:18323/file/old');
+    expect(sent[0].msg.params.files[0].name).toBe('x.png');
+  });
+
+  it('set_input_files walks a same-origin frame path in the CDP expression', async () => {
+    let expr = null;
+    chrome.debugger.sendCommand.mockImplementation((_t, method, params, cb) => {
+      if (method === 'Runtime.evaluate') { expr = params.expression; cb({ result: { objectId: 'o' } }); }
+      else if (method === 'Runtime.callFunctionOn') cb({ result: { value: { tagName: 'INPUT', type: 'file', multiple: false, name: 'g' } } });
+      else cb({});
+    });
+    const r = await api.setInputFiles(1, 'input[type=file]', ['/a.zip'], '#win_open_ifm', fallback);
+    expect(expr).toContain('["#win_open_ifm"]');
+    expect(expr).toContain('contentDocument');
+    expect(r).toEqual({ attached: 1, multiple: false, name: 'g', frame: '#win_open_ifm' });
+  });
+
+  it('set_input_files reports a missing frame clearly', async () => {
+    chrome.debugger.sendCommand.mockImplementation((_t, method, _p, cb) => {
+      if (method === 'Runtime.evaluate') cb({ exceptionDetails: { exception: { description: 'Error: __tw_frame_missing:#nope\n    at <anonymous>' } } });
+      else cb({});
+    });
+    await expect(api.setInputFiles(1, 'input', ['/a.zip'], '#nope', fallback)).rejects.toThrow(/frame "#nope" not found/);
+  });
+
+  it('set_input_files falls back to the content script for a cross-origin frame', async () => {
+    chrome.debugger.sendCommand.mockImplementation((_t, method, _p, cb) => {
+      if (method === 'Runtime.evaluate') cb({ exceptionDetails: { exception: { description: 'Error: __tw_frame_xorigin:#x' } } });
+      else cb({});
+    });
+    okFetch();
+    const sent = wireContent();
+    const r = await api.setInputFiles(1, 'input[type=file]', ['/a.zip'], '#x', fallback);
+    expect(sent[0].msg.action).toBe('drag_drop_file');
+    expect(sent[0].msg.params).toMatchObject({ selector: 'input[type=file]', inputOnly: true, __framePath: '#x' });
+    expect(sent[0].msg.params.files[0].b64).toBe('aGk=');
+    expect(r).toMatchObject({ attached: 1, method: 'content-script input.files', name: 'gerber', frame: '#x' });
+    expect(r.note).toMatch(/cross-origin/);
+  });
+
+  it('set_input_files without fallback grants refuses a cross-origin frame', async () => {
+    chrome.debugger.sendCommand.mockImplementation((_t, method, _p, cb) => {
+      if (method === 'Runtime.evaluate') cb({ exceptionDetails: { exception: { description: 'Error: __tw_frame_xorigin:#x' } } });
+      else cb({});
+    });
+    await expect(api.setInputFiles(1, 'input', ['/a.zip'], '#x', null)).rejects.toThrow(/cross-origin/);
+  });
+
+  it('set_input_files falls back when chrome.debugger is missing', async () => {
+    const dbg = chrome.debugger;
+    chrome.debugger = undefined;
+    try {
+      okFetch();
+      const sent = wireContent();
+      const r = await api.setInputFiles(1, '#f', ['/a.zip'], '', fallback);
+      expect(sent[0].opts).toEqual({ frameId: 0 });
+      expect(r.method).toBe('content-script input.files');
+      expect(r.note).toMatch(/chrome\.debugger is not available/);
+    } finally {
+      chrome.debugger = dbg;
+    }
   });
 });
 
