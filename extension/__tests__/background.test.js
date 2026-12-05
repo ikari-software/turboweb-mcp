@@ -1775,7 +1775,7 @@ describe('ping/pong health check', () => {
 // frame-local DOM reads (resolved to a frameId, offset injected).
 // ============================================================
 describe('read tools frame routing', () => {
-  it.each(['read_form'])('toContent routes %s to the resolved frame', async (action) => {
+  it.each(['read_form', 'extract_table'])('toContent routes %s to the resolved frame', async (action) => {
     let actionSend = null;
     chrome.tabs.sendMessage.mockImplementation((id, msg, opts, cb) => {
       if (msg.action === 'ping') { if (cb) cb({ ok: true }); return; }

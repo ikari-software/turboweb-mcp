@@ -1077,7 +1077,7 @@ async function ensureContentScript(tabId) {
 const FRAME_LOCAL_ACTIONS = new Set([
   'extract_text', 'find_text', 'inspect', 'get_interactive_map', 'query_elements',
   'click', 'type_text', 'fill_input', 'scroll', 'scroll_into_view', 'get_html', 'get_page_structure',
-  'read_form',
+  'read_form', 'extract_table',
 ]);
 
 // Actions that legitimately receive a `frame` param but resolve it themselves in
@@ -2201,6 +2201,14 @@ async function dispatch(action, params) {
       return await toContent(params.tabId, 'read_form', {
         selector: params.selector, visibleOnly: params.visibleOnly, includeHidden: params.includeHidden,
         serialize: params.serialize, includeOptions: params.includeOptions, errors: params.errors,
+        frame: params.frame,
+      });
+
+    case 'extract_table':
+      return await toContent(params.tabId, 'extract_table', {
+        selector: params.selector, hasHeader: params.hasHeader, rowText: params.rowText,
+        rowRegex: params.rowRegex, columns: params.columns, includeLinks: params.includeLinks,
+        caseSensitive: params.caseSensitive, limit: params.limit, offset: params.offset,
         frame: params.frame,
       });
 

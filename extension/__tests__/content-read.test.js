@@ -13,7 +13,7 @@ beforeAll(() => {
   chrome.runtime.onMessage.addListener.mockImplementation(() => {});
   const filePath = path.resolve(__dirname, '../content.js');
   let code = fs.readFileSync(filePath, 'utf8');
-  const fns = ['sel', 'pageCapabilities', 'findText', 'extractText', 'readForm'].join(', ');
+  const fns = ['sel', 'pageCapabilities', 'findText', 'extractText', 'readForm', 'extractTable'].join(', ');
   code = code.replace(/\}\)\(\);?\s*$/, `globalThis.__contentAPI = { ${fns} };\n})();`);
   new vm.Script(code, { filename: filePath }).runInThisContext();
   api = globalThis.__contentAPI;
@@ -320,5 +320,103 @@ describe('readForm', () => {
 
   it('throws when the selector matches nothing', () => {
     expect(() => api.readForm({ selector: '#nope' })).toThrow(/Form not found/);
+  });
+});
+
+describe('extractTable', () => {
+  const PARTS =
+    '<table id="small"><tr><td>layout</td></tr></table>' +
+    '<table id="parts"><thead><tr><th>Part</th><th>Interface Type</th><th>Price</th><th></th></tr></thead>' +
+    '<tbody>' +
+    '<tr><td>KSA0M211</td><td>RGB</td><td>1.20</td><td><a href="/buy/1">Buy</a></td></tr>' +
+    '<tr><td>KSA0M212</td><td>LVDS</td><td>2.40</td><td><a href="/buy/2">Buy</a></td></tr>' +
+    '<tr><td>XYZ</td><td>RGB</td><td>3.60</td><td></td></tr>' +
+    '</tbody></table>';
+
+  it('maps rows to header names on the table with most rows', () => {
+    document.body.innerHTML = PARTS;
+    const r = api.extractTable({});
+    expect(r.table).toMatchObject({ selector: '#parts', rowCount: 3, tablesFound: 2 });
+    expect(r.headers).toEqual(['Part', 'Interface Type', 'Price', 'col4']);
+    expect(r.rows[0].cells).toEqual({ Part: 'KSA0M211', 'Interface Type': 'RGB', Price: '1.20', col4: 'Buy' });
+    expect(r.rows[0].index).toBe(0);
+    expect(r.rows[0].selector).toBeTruthy();
+    expect(r.matched).toBe(3);
+  });
+
+  it('picks a table by header text and filters rows by text', () => {
+    document.body.innerHTML = PARTS;
+    const r = api.extractTable({ hasHeader: 'interface', rowText: 'rgb', columns: ['Part', 'price', 'Nope'] });
+    expect(r.headers).toEqual(['Part', 'Price']);
+    expect(r.rows.map((x) => x.cells)).toEqual([
+      { Part: 'KSA0M211', Price: '1.20' },
+      { Part: 'XYZ', Price: '3.60' },
+    ]);
+    expect(r.rows.map((x) => x.index)).toEqual([0, 2]);
+    expect(r.missingColumns).toEqual(['Nope']);
+  });
+
+  it('filters rows by regex and includes links', () => {
+    document.body.innerHTML = PARTS;
+    const r = api.extractTable({ selector: '#parts', rowRegex: 'KSA0M2\\d2', includeLinks: true });
+    expect(r.rows).toHaveLength(1);
+    expect(r.rows[0].cells.Part).toBe('KSA0M212');
+    expect(r.rows[0].links).toEqual([{ text: 'Buy', href: new URL('/buy/2', location.href).href }]);
+  });
+
+  it('pages matching rows with limit and offset', () => {
+    document.body.innerHTML = PARTS;
+    const a = api.extractTable({ selector: '#parts', limit: 2 });
+    expect(a).toMatchObject({ returned: 2, matched: 3, nextOffset: 2 });
+    const b = api.extractTable({ selector: '#parts', limit: 2, offset: 2 });
+    expect(b.rows.map((x) => x.cells.Part)).toEqual(['XYZ']);
+    expect(b.nextOffset).toBeUndefined();
+  });
+
+  it('uses a first row of <th> as header, handles colspan and duplicate names', () => {
+    document.body.innerHTML =
+      '<table><tr><th>Name</th><th colspan="2">Price</th></tr>' +
+      '<tr><td>a</td><td>1</td><td>2</td></tr>' +
+      '<tr><td colspan="2">wide</td><td>3</td></tr></table>';
+    const r = api.extractTable({});
+    expect(r.headers).toEqual(['Name', 'Price', 'Price (2)']);
+    expect(r.rows.map((x) => x.cells)).toEqual([
+      { Name: 'a', Price: '1', 'Price (2)': '2' },
+      { Name: 'wide', Price: '', 'Price (2)': '3' },
+    ]);
+  });
+
+  it('names columns positionally when there is no header row', () => {
+    document.body.innerHTML = '<table><tr><td>x</td><td>y</td></tr></table>';
+    const r = api.extractTable({});
+    expect(r.headers).toEqual(['col1', 'col2']);
+    expect(r.rows[0].cells).toEqual({ col1: 'x', col2: 'y' });
+  });
+
+  it('ignores rows of nested tables', () => {
+    document.body.innerHTML =
+      '<table id="outer"><tr><th>A</th></tr><tr><td><table><tr><td>inner</td></tr></table></td></tr></table>';
+    const r = api.extractTable({ selector: '#outer' });
+    expect(r.table.rowCount).toBe(1);
+    expect(r.rows[0].cells.A).toBe('inner');
+  });
+
+  it('reads ARIA grids', () => {
+    document.body.innerHTML =
+      '<div role="grid" id="g">' +
+      '<div role="row"><span role="columnheader">Name</span><span role="columnheader">Qty</span></div>' +
+      '<div role="row"><span role="gridcell">Bolt</span><span role="gridcell">10</span></div>' +
+      '</div>';
+    const r = api.extractTable({});
+    expect(r.table.selector).toBe('#g');
+    expect(r.rows[0].cells).toEqual({ Name: 'Bolt', Qty: '10' });
+  });
+
+  it('throws clear errors when nothing matches', () => {
+    document.body.innerHTML = '<p>no tables</p>';
+    expect(() => api.extractTable({})).toThrow(/No table found/);
+    document.body.innerHTML = PARTS;
+    expect(() => api.extractTable({ hasHeader: 'Voltage' })).toThrow(/No table has a header/);
+    expect(() => api.extractTable({ selector: '#missing' })).toThrow(/Element not found/);
   });
 });

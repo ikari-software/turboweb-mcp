@@ -99,14 +99,46 @@ func TestRegisterReadTools(t *testing.T) {
 	s := server.NewMCPServer("test", "1.0.0", server.WithToolCapabilities(false))
 	registerReadTools(s)
 	tools := s.ListTools()
-	tool, ok := tools["read_form"]
-	if !ok {
-		t.Fatal("read_form not registered")
+	want := map[string][]string{
+		"read_form":     {"tabId", "intent", "selector", "frame", "serialize"},
+		"extract_table": {"tabId", "intent", "selector", "frame", "hasHeader", "rowRegex", "columns"},
 	}
-	props := tool.Tool.InputSchema.Properties
-	for _, k := range []string{"tabId", "intent", "selector", "frame", "serialize"} {
-		if _, ok := props[k]; !ok {
-			t.Errorf("read_form missing param %q", k)
+	for name, params := range want {
+		tool, ok := tools[name]
+		if !ok {
+			t.Errorf("%s not registered", name)
+			continue
 		}
+		for _, k := range params {
+			if _, ok := tool.Tool.InputSchema.Properties[k]; !ok {
+				t.Errorf("%s missing param %q", name, k)
+			}
+		}
+	}
+}
+
+func TestHandleExtractTable_ForwardsOptions(t *testing.T) {
+	args := map[string]any{
+		"tabId": float64(7), "selector": "#results", "hasHeader": "Interface Type",
+		"rowText": "RGB", "rowRegex": "KSA0M\\d+", "caseSensitive": true, "includeLinks": true,
+		"limit": float64(10), "offset": float64(20), "frame": "#f",
+	}
+	action, params := callEcho(t, handleExtractTable, args)
+	if action != "extract_table" {
+		t.Errorf("action = %q, want extract_table", action)
+	}
+	for k, v := range args {
+		if k == "tabId" {
+			continue
+		}
+		if params[k] != v {
+			t.Errorf("%s = %v, want %v", k, params[k], v)
+		}
+	}
+	args["columns"] = []any{"Part", "Price"}
+	_, params = callEcho(t, handleExtractTable, args)
+	cols, _ := params["columns"].([]any)
+	if len(cols) != 2 || cols[0] != "Part" {
+		t.Errorf("columns not forwarded: %v", params["columns"])
 	}
 }

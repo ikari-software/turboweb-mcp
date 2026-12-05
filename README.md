@@ -192,7 +192,7 @@ Browser & page: `connection_status`, `list_tabs`, `open_tab`, `close_tabs`, `mov
 
 DOM: `extract_text`, `find_text`, `inspect`, `query_elements`, `get_html`,
 `get_interactive_map`, `describe`, `dom_snapshot`, `get_accessibility_tree`,
-`read_form`.
+`read_form`, `extract_table`.
 
 Interaction: `click`, `type_text`, `scroll`, `cdp_click`, `cdp_type`,
 `cdp_key`, `cdp_scroll`, `set_input_files`, `intercept_file_chooser`.

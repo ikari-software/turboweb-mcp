@@ -1051,6 +1051,155 @@
     return out;
   }
 
+  // --- extract_table: rows mapped to header names (bd turboweb-ai5.7) ---
+  // Works on native <table>s and ARIA tables/grids. Rows come back as
+  // {header: cellText} objects, optionally filtered by row text and trimmed
+  // to chosen columns. Cells are placed by colspan; rowspan is not expanded.
+  const ARIA_TABLE = '[role="table"],[role="grid"],[role="treegrid"]';
+  const ARIA_CELL = '[role="cell"],[role="gridcell"],[role="columnheader"],[role="rowheader"]';
+
+  function cellText(el) {
+    return String(el.innerText ?? el.textContent ?? '').replace(/\s+/g, ' ').trim().substring(0, 500);
+  }
+
+  function tableModel(t) {
+    const native = t.tagName === 'TABLE';
+    let rows;
+    if (native) rows = [...t.rows];
+    else rows = [...t.querySelectorAll('[role="row"]')].filter((r) => r.closest(ARIA_TABLE) === t);
+    const cellsOf = native
+      ? (r) => [...r.cells]
+      : (r) => [...r.querySelectorAll(ARIA_CELL)].filter((c) => c.closest('[role="row"]') === r);
+    const isHeaderCell = (c) => c.tagName === 'TH' || c.getAttribute('role') === 'columnheader';
+
+    // Header row: the last <thead> row, else the first row made only of
+    // header cells, else none (columns get positional names).
+    let headerRow = null;
+    const headRows = new Set();
+    if (native && t.tHead && t.tHead.rows.length) {
+      for (const r of t.tHead.rows) headRows.add(r);
+      headerRow = t.tHead.rows[t.tHead.rows.length - 1];
+    } else {
+      for (const r of rows) {
+        const cs = cellsOf(r);
+        if (!cs.length) continue;
+        if (cs.every(isHeaderCell)) { headerRow = r; headRows.add(r); }
+        break;
+      }
+    }
+
+    const span = (c) => Math.max(1, Math.min(parseInt(c.getAttribute('colspan') || '1', 10) || 1, 100));
+    const names = [];
+    if (headerRow) {
+      for (const c of cellsOf(headerRow)) {
+        const txt = cellText(c);
+        for (let i = 0; i < span(c); i++) names.push(txt);
+      }
+    }
+    const dataRows = rows.filter((r) => !headRows.has(r) && cellsOf(r).length);
+    let width = names.length;
+    for (const r of dataRows) width = Math.max(width, cellsOf(r).reduce((n, c) => n + span(c), 0));
+    // Unique, non-empty header names: blanks become colN, repeats get " (2)".
+    const used = new Map();
+    const headers = [];
+    for (let i = 0; i < width; i++) {
+      let h = names[i] || ('col' + (i + 1));
+      const n = (used.get(h) || 0) + 1;
+      used.set(h, n);
+      if (n > 1) h = h + ' (' + n + ')';
+      headers.push(h);
+    }
+    return { headers, dataRows, cellsOf, span, native };
+  }
+
+  function extractTable({ selector, hasHeader, rowText, rowRegex, columns, includeLinks = false,
+    caseSensitive = false, limit = 100, offset = 0, frame } = {}) {
+    const { root: doc, framePath } = frameCtx(frame);
+    const isTable = (el) => el.tagName === 'TABLE' || el.matches(ARIA_TABLE);
+    let scope = doc;
+    let table = null;
+    if (selector) {
+      const el = doc.querySelector(selector);
+      if (!el) throw new Error('Element not found: ' + selector);
+      if (isTable(el)) table = el; else scope = el;
+    }
+    const candidates = table ? [table] : [...scope.querySelectorAll('table,' + ARIA_TABLE)];
+    if (!candidates.length) throw new Error('No table found' + (selector ? ' in ' + selector : ' on the page'));
+
+    let model;
+    if (hasHeader) {
+      const want = String(hasHeader).toLowerCase();
+      for (const t of candidates) {
+        const m = tableModel(t);
+        if (m.headers.some((h) => h.toLowerCase().includes(want))) { table = t; model = m; break; }
+      }
+      if (!table) throw new Error('No table has a header containing ' + JSON.stringify(hasHeader) + ' (' + candidates.length + ' table(s) checked)');
+    } else if (!table) {
+      // The table with the most data rows: layout tables are usually small.
+      let best = -1;
+      for (const t of candidates) {
+        const m = tableModel(t);
+        if (m.dataRows.length > best) { best = m.dataRows.length; table = t; model = m; }
+      }
+    }
+    if (!model) model = tableModel(table);
+    const { headers, dataRows, cellsOf, span } = model;
+
+    let keep = null, missingColumns;
+    if (Array.isArray(columns) && columns.length) {
+      keep = [];
+      missingColumns = [];
+      for (const c of columns) {
+        const want = String(c);
+        let i = headers.indexOf(want);
+        if (i < 0) i = headers.findIndex((h) => h.toLowerCase() === want.toLowerCase());
+        if (i < 0) missingColumns.push(want); else keep.push(i);
+      }
+    }
+
+    let filter = null;
+    if (rowRegex) filter = textMatcher(rowRegex, { regex: true, caseSensitive });
+    else if (rowText) filter = textMatcher(rowText, { regex: false, caseSensitive });
+    const tester = filter && new RegExp(filter.source, filter.flags.replace('g', ''));
+
+    const start = Math.max(0, Math.floor(Number(offset) || 0));
+    const max = Math.max(1, Math.min(Math.floor(Number(limit) || 100), 1000));
+    const out = [];
+    let matched = 0;
+    dataRows.forEach((r, index) => {
+      const texts = new Array(headers.length).fill('');
+      let pos = 0;
+      for (const c of cellsOf(r)) {
+        if (pos < texts.length) texts[pos] = cellText(c);
+        pos += span(c);
+      }
+      if (tester && !tester.test(texts.join(' | '))) return;
+      if (matched++ < start || out.length >= max) return;
+      const cells = {};
+      for (const i of (keep || headers.map((_, j) => j))) cells[headers[i]] = texts[i];
+      const row = { index, cells, selector: sel(r) };
+      if (includeLinks) {
+        const links = [...r.querySelectorAll('a[href]')].slice(0, 20)
+          .map((a) => ({ text: cellText(a).substring(0, 120), href: a.href }));
+        if (links.length) row.links = links;
+      }
+      out.push(row);
+    });
+
+    const res = {
+      frame: framePath || undefined,
+      table: { selector: sel(table), rowCount: dataRows.length, tablesFound: candidates.length },
+      headers: keep ? keep.map((i) => headers[i]) : headers,
+      matched,
+      offset: start,
+      returned: out.length,
+      rows: out,
+    };
+    if (missingColumns && missingColumns.length) res.missingColumns = missingColumns;
+    if (start + out.length < matched) res.nextOffset = start + out.length;
+    return res;
+  }
+
   // --- Page capability probe ---
   // Best-effort diagnostics so an agent can route around a page's constraints
   // up front instead of discovering each broken tool one failed call at a
@@ -3292,7 +3441,7 @@
     const READING_ACTIONS = new Set([
       'find_text', 'extract_text', 'inspect', 'get_interactive_map',
       'get_html', 'page_yaml', 'get_page_structure', 'dom_snapshot',
-      'get_accessibility_tree', 'query_elements', 'read_form', 'describe', 'turbo_snapshot',
+      'get_accessibility_tree', 'query_elements', 'read_form', 'extract_table', 'describe', 'turbo_snapshot',
       'list_frames',
     ]);
 
@@ -3317,6 +3466,7 @@
       ['get_accessibility_tree', 'sweep'],
       ['query_elements',      'sweep'],
       ['read_form',           'sweep'],
+      ['extract_table',       'sweep'],
       ['list_frames',         'sweep'],
       // Browser-state read → corner pulse
       ['get_cookies',         'pulse'],
@@ -3797,6 +3947,7 @@
       navigate_frame: (p) => navigateFrame(p),
       inspect_form: (p) => inspectForm(p),
       read_form: (p) => readForm(p),
+      extract_table: (p) => extractTable(p),
       page_capabilities: (p) => pageCapabilities(p),
       click: (p) => clickElement(p),
       prepare_for_user_click: (p) => prepareForUserClick(p),
