@@ -57,9 +57,16 @@ func registerDomTools(s *server.MCPServer) {
 	// --- extract_text ---
 	addTool(s,
 		mcp.NewTool("extract_text",
-			mcp.WithDescription("Fast DOM-based OCR: extract ALL visible text on the page with spatial positions (x, y, width, height). Instant — no image processing needed. Supports scoping by CSS selector or viewport region. Add `question` to get a concise Haiku-processed answer instead of raw data."),
+			mcp.WithDescription("Fast DOM-based OCR: extract ALL visible text on the page with spatial positions (x, y, width, height). Instant — no image processing needed. Supports scoping by CSS selector or viewport region. "+
+				"format:\"text\" returns the text as ONE plain string with line breaks kept (cheaper than blocks when you just need to read), paged with offset/maxChars: "+
+				"when truncated, call again with offset=nextOffset. includeHidden also reads text that is not rendered (collapsed tabs, closed accordions). "+
+				"Add `question` to get a concise Haiku-processed answer instead of raw data."),
 			tabIDParam(),
 			mcp.WithString("selector", mcp.Description("CSS selector to scope extraction to a subtree")),
+			mcp.WithString("format", mcp.Description("\"blocks\" (default): positioned text blocks. \"text\": one plain-text string with line breaks kept"), mcp.Enum("blocks", "text")),
+			mcp.WithBoolean("includeHidden", mcp.Description("Include text that is not rendered (display:none, collapsed tabs). Default false. Hidden blocks are flagged hidden:true")),
+			mcp.WithNumber("maxChars", mcp.Description("format \"text\" only: max characters to return (default 20000, max 500000)")),
+			mcp.WithNumber("offset", mcp.Description("Paging: skip this many characters (format \"text\") or blocks (format \"blocks\"). Use the nextOffset from a truncated result")),
 			mcp.WithObject("region",
 				mcp.Description("Only return text within this viewport rectangle {rx, ry, rw, rh}"),
 				mcp.Properties(map[string]any{
@@ -79,11 +86,19 @@ func registerDomTools(s *server.MCPServer) {
 	// --- find_text ---
 	addTool(s,
 		mcp.NewTool("find_text",
-			mcp.WithDescription("Search for visible text on the page (like Cmd+F). Returns matching elements with positions, text content, and CSS selectors. Add `question` for Haiku-processed answer."),
-			mcp.WithString("query", mcp.Required(), mcp.Description("Text to search for")),
+			mcp.WithDescription("Search for visible text on the page (like Cmd+F). Returns matching elements with positions, text content, and CSS selectors. "+
+				"regex:true treats query as a JavaScript regular expression. context:N (characters) or contextLines:N instead searches the whole text of the page "+
+				"(or of `selector`) and returns each hit with the text around it — use this to read the value next to a label, e.g. query \"Stock:\" with contextLines 2. "+
+				"includeHidden also searches text that is not rendered. Add `question` for Haiku-processed answer."),
+			mcp.WithString("query", mcp.Required(), mcp.Description("Text to search for (a regular expression when regex is true)")),
 			tabIDParam(),
 			mcp.WithNumber("max", mcp.Description("Max results (default 20)")),
 			mcp.WithBoolean("caseSensitive", mcp.Description("Case sensitive search (default false)")),
+			mcp.WithBoolean("regex", mcp.Description("Treat query as a JavaScript regular expression source, e.g. \"lead time|stock\" (default false)")),
+			mcp.WithString("selector", mcp.Description("CSS selector to limit the search to a subtree")),
+			mcp.WithBoolean("includeHidden", mcp.Description("Also match text that is not rendered (display:none, collapsed tabs). Default false. Hidden matches are flagged hidden:true")),
+			mcp.WithNumber("context", mcp.Description("Return N characters of surrounding text around each hit (max 5000). Switches to whole-text search: results come back as hits[{index, match, context}]")),
+			mcp.WithNumber("contextLines", mcp.Description("Return N lines before and after each matching line (max 50). Switches to whole-text search: results come back as hits[{line, match, context}]")),
 			mcp.WithString("question", mcp.Description("If provided, Haiku preprocesses the results and returns a concise answer")),
 			frameOpt(),
 		),

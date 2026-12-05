@@ -114,7 +114,7 @@ function summariseResult(action, result) {
     if (action === 'list_tabs' && Array.isArray(result)) return `${result.length} tabs`;
     if (action === 'find_text') return `${result.found ?? result.results?.length ?? 0} matches`;
     if (action === 'get_interactive_map') return `${result.elements?.length ?? 0} elements`;
-    if (action === 'extract_text') return `${result.count ?? 0} blocks`;
+    if (action === 'extract_text') return result.format === 'text' ? `${result.length ?? 0} chars` : `${result.count ?? 0} blocks`;
     if (action === 'click') return result.clicked || 'clicked';
     if (action === 'type_text') return `typed ${result.typed ?? 0} chars`;
     if (action === 'scroll') return `scroll ${result.scrollX ?? 0},${result.scrollY ?? 0}`;
@@ -2089,11 +2089,15 @@ async function dispatch(action, params) {
     case 'extract_text':
       return await toContent(params.tabId, 'extract_text', {
         selector: params.selector, region: params.region, max: params.max, frame: params.frame,
+        format: params.format, includeHidden: params.includeHidden,
+        maxChars: params.maxChars, offset: params.offset,
       });
 
     case 'find_text':
       return await toContent(params.tabId, 'find_text', {
         query: params.query, max: params.max, caseSensitive: params.caseSensitive, frame: params.frame,
+        regex: params.regex, selector: params.selector, includeHidden: params.includeHidden,
+        context: params.context, contextLines: params.contextLines,
       });
 
     case 'inspect':

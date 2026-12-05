@@ -314,18 +314,87 @@
     return { navigated: true, frame, url, method: 'src' };
   }
 
-  // --- Extract visible text with positions (DOM-based OCR) ---
-  // Now supports: selector scope, region filter {rx,ry,rw,rh}, and max results
-  function extractText({ selector, region, max = 500, frame } = {}) {
-    const { root: fdoc, off, framePath } = frameCtx(frame);
+  // --- Text helpers shared by extract_text / find_text ---
+  // Elements whose text is never page copy (code, styles, inert templates).
+  const NON_TEXT_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE']);
+
+  function isStyleHidden(el) {
+    const st = gcs(el);
+    return st.display === 'none' || st.visibility === 'hidden';
+  }
+
+  // The plain text of a subtree. Visible text comes from innerText, which
+  // keeps the rendered line breaks. includeHidden walks every text node
+  // instead (collapsed tabs, closed accordions), one line per text node,
+  // since textContent would run block boundaries together.
+  function scopeText(root, includeHidden) {
+    if (!includeHidden) return root.innerText ?? root.textContent ?? '';
+    const doc = root.ownerDocument || document;
+    const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        const el = node.parentElement;
+        if (!el || NON_TEXT_TAGS.has(el.tagName)) return NodeFilter.FILTER_REJECT;
+        return node.textContent.trim() ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
+      },
+    });
+    const lines = [];
+    while (walker.nextNode()) lines.push(walker.currentNode.textContent.replace(/\s+/g, ' ').trim());
+    return lines.join('\n');
+  }
+
+  // Tidy innerText for an agent: unify line endings, drop trailing spaces,
+  // and squeeze runs of blank lines to one. Cheaper tokens, same content.
+  function normalizeText(t) {
+    return String(t).replace(/\r\n?/g, '\n').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+  }
+
+  // A global RegExp for the query: the query itself when regex=true,
+  // otherwise the query escaped as a literal. Built from data, never run as code.
+  function textMatcher(query, { regex = false, caseSensitive = false } = {}) {
+    const flags = caseSensitive ? 'g' : 'gi';
+    if (!regex) return new RegExp(String(query).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), flags);
+    try { return new RegExp(query, flags); }
+    catch (e) { throw new Error('Invalid regex ' + JSON.stringify(query) + ': ' + e.message); }
+  }
+
+  function scopeRoot(fdoc, selector) {
     const root = selector ? fdoc.querySelector(selector) : fdoc.body;
     if (!root) throw new Error('Element not found: ' + selector);
+    return root;
+  }
+
+  // --- Extract visible text with positions (DOM-based OCR) ---
+  // Blocks mode (default): positioned text blocks, with selector scope, region
+  // filter {rx,ry,rw,rh}, max and offset paging. format:"text" instead returns
+  // the scope's text as one string (line breaks kept), paged by offset/maxChars.
+  function extractText({ selector, region, max = 500, frame, format = 'blocks',
+    includeHidden = false, maxChars = 20000, offset = 0 } = {}) {
+    const { root: fdoc, off, framePath } = frameCtx(frame);
+    const root = scopeRoot(fdoc, selector);
+    const start = Math.max(0, Math.floor(Number(offset) || 0));
+
+    if (format === 'text') {
+      if (region) throw new Error('region is not supported with format "text"; use a selector to scope instead');
+      const full = normalizeText(scopeText(root, includeHidden));
+      const limit = Math.max(1, Math.min(Math.floor(Number(maxChars) || 20000), 500000));
+      const text = full.substring(start, start + limit);
+      const end = start + text.length;
+      const res = {
+        frame: framePath || undefined, format: 'text',
+        totalLength: full.length, offset: start, length: text.length,
+        truncated: end < full.length, text,
+      };
+      if (end < full.length) res.nextOffset = end;
+      return res;
+    }
+    if (format !== 'blocks') throw new Error('format must be "blocks" or "text"');
 
     const walker = fdoc.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
       acceptNode(node) {
         if (!node.textContent.trim()) return NodeFilter.FILTER_REJECT;
         const el = node.parentElement;
-        if (!el) return NodeFilter.FILTER_REJECT;
+        if (!el || NON_TEXT_TAGS.has(el.tagName)) return NodeFilter.FILTER_REJECT;
+        if (includeHidden) return NodeFilter.FILTER_ACCEPT;
         const st = gcs(el);
         if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return NodeFilter.FILTER_REJECT;
         return NodeFilter.FILTER_ACCEPT;
@@ -340,10 +409,11 @@
     }
 
     const out = [];
+    let seen = 0, truncated = false;
     for (const [el, texts] of blocks) {
-      if (out.length >= max) break;
       const r = el.getBoundingClientRect();
-      if (r.width < 1 || r.height < 1) continue;
+      const zero = r.width < 1 || r.height < 1;
+      if (zero && !includeHidden) continue;
       // Region filter: skip if outside specified rectangle
       if (region) {
         const { rx, ry, rw, rh } = region;
@@ -351,29 +421,70 @@
       }
       const text = texts.join(' ').trim();
       if (!text) continue;
-      out.push({
+      if (seen++ < start) continue;
+      if (out.length >= max) { truncated = true; break; }
+      const block = {
         text: text.substring(0, 500),
         x: Math.round(r.x + off.x), y: Math.round(r.y + off.y),
         w: Math.round(r.width), h: Math.round(r.height),
         tag: el.tagName.toLowerCase(),
-      });
+      };
+      if (includeHidden && (zero || isStyleHidden(el))) block.hidden = true;
+      out.push(block);
     }
-    return { viewport: viewport(), frame: framePath || undefined, count: out.length, blocks: out };
+    const res = { viewport: viewport(), frame: framePath || undefined, count: out.length, blocks: out };
+    if (start) res.offset = start;
+    if (truncated) { res.truncated = true; res.nextOffset = start + out.length; }
+    return res;
   }
 
   // --- Find elements by visible text (like Cmd+F but structured) ---
-  function findText({ query, max = 20, caseSensitive = false, frame }) {
+  // Element mode (default): each element whose own text matches, with its
+  // position and a selector. With context (chars) or contextLines, matches
+  // are searched in the scope's whole text instead, and each hit comes back
+  // with the surrounding text, so a match can span elements.
+  function findText({ query, max = 20, caseSensitive = false, frame, regex = false, selector,
+    includeHidden = false, context = 0, contextLines = 0 }) {
     if (!query) throw new Error('query is required');
     const { root: fdoc, off, framePath } = frameCtx(frame);
-    const q = caseSensitive ? query : query.toLowerCase();
-    const walker = fdoc.createTreeWalker(fdoc.body, NodeFilter.SHOW_TEXT, {
+    const root = scopeRoot(fdoc, selector);
+    const re = textMatcher(query, { regex, caseSensitive });
+    const tester = new RegExp(re.source, re.flags.replace('g', ''));
+    const ctxChars = Math.max(0, Math.min(Math.floor(Number(context) || 0), 5000));
+    const ctxLines = Math.max(0, Math.min(Math.floor(Number(contextLines) || 0), 50));
+
+    if (ctxChars || ctxLines) {
+      const text = normalizeText(scopeText(root, includeHidden));
+      const hits = [];
+      if (ctxLines) {
+        const lines = text.split('\n');
+        for (let i = 0; i < lines.length && hits.length < max; i++) {
+          const m = lines[i].match(tester);
+          if (!m) continue;
+          hits.push({
+            line: i + 1, match: m[0],
+            context: lines.slice(Math.max(0, i - ctxLines), i + ctxLines + 1).join('\n'),
+          });
+        }
+      } else {
+        let m;
+        re.lastIndex = 0;
+        while (hits.length < max && (m = re.exec(text))) {
+          if (m[0] === '') { re.lastIndex++; continue; }
+          const from = Math.max(0, m.index - ctxChars);
+          const to = Math.min(text.length, m.index + m[0].length + ctxChars);
+          hits.push({ index: m.index, match: m[0], context: text.substring(from, to) });
+        }
+      }
+      return { query, frame: framePath || undefined, mode: 'context', textLength: text.length, found: hits.length, hits };
+    }
+
+    const walker = fdoc.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
       acceptNode(node) {
-        const t = caseSensitive ? node.textContent : node.textContent.toLowerCase();
-        if (!t.includes(q)) return NodeFilter.FILTER_REJECT;
+        if (!tester.test(node.textContent)) return NodeFilter.FILTER_REJECT;
         const el = node.parentElement;
-        if (!el) return NodeFilter.FILTER_REJECT;
-        const st = gcs(el);
-        if (st.display === 'none' || st.visibility === 'hidden') return NodeFilter.FILTER_REJECT;
+        if (!el || NON_TEXT_TAGS.has(el.tagName)) return NodeFilter.FILTER_REJECT;
+        if (!includeHidden && isStyleHidden(el)) return NodeFilter.FILTER_REJECT;
         return NodeFilter.FILTER_ACCEPT;
       }
     });
@@ -386,13 +497,18 @@
       if (seen.has(el)) continue;
       seen.add(el);
       const r = el.getBoundingClientRect();
-      out.push({
-        text: el.innerText.substring(0, 300),
+      const hidden = includeHidden && (r.width < 1 || r.height < 1 || isStyleHidden(el));
+      const own = hidden ? el.textContent : (el.innerText ?? el.textContent);
+      const item = {
+        text: String(own || '').substring(0, 300),
         x: Math.round(r.x + off.x), y: Math.round(r.y + off.y),
         w: Math.round(r.width), h: Math.round(r.height),
         tag: el.tagName.toLowerCase(),
         selector: sel(el),
-      });
+      };
+      if (regex) { const m = walker.currentNode.textContent.match(tester); if (m) item.match = m[0]; }
+      if (hidden) item.hidden = true;
+      out.push(item);
     }
     return { query, frame: framePath || undefined, found: out.length, results: out };
   }

@@ -45,3 +45,35 @@ func TestHandlePageCapabilities_ForwardsTextHead(t *testing.T) {
 		t.Errorf("textHead not forwarded: %v", params)
 	}
 }
+
+func TestHandleFindText_ForwardsSearchOptions(t *testing.T) {
+	args := map[string]any{
+		"tabId": float64(7), "query": "Stock:\\s*\\d+", "regex": true, "selector": "#main",
+		"includeHidden": true, "context": float64(200), "contextLines": float64(2),
+	}
+	action, params := callEcho(t, handleFindText, args)
+	if action != "find_text" {
+		t.Errorf("action = %q", action)
+	}
+	for _, k := range []string{"query", "regex", "selector", "includeHidden", "context", "contextLines"} {
+		if params[k] != args[k] {
+			t.Errorf("%s = %v, want %v", k, params[k], args[k])
+		}
+	}
+}
+
+func TestHandleExtractText_ForwardsTextFormat(t *testing.T) {
+	args := map[string]any{
+		"tabId": float64(7), "format": "text", "includeHidden": true,
+		"maxChars": float64(5000), "offset": float64(5000),
+	}
+	action, params := callEcho(t, handleExtractText, args)
+	if action != "extract_text" {
+		t.Errorf("action = %q", action)
+	}
+	for _, k := range []string{"format", "includeHidden", "maxChars", "offset"} {
+		if params[k] != args[k] {
+			t.Errorf("%s = %v, want %v", k, params[k], args[k])
+		}
+	}
+}
