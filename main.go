@@ -173,7 +173,8 @@ func addTool(s *server.MCPServer, tool mcp.Tool, handler server.ToolHandlerFunc)
 	// browser rejects them with a bare SyntaxError.
 	_, hasSel := tool.InputSchema.Properties["selector"]
 	_, hasFrame := tool.InputSchema.Properties["frame"]
-	if hasSel || hasFrame {
+	_, hasWithin := tool.InputSchema.Properties["within"]
+	if hasSel || hasFrame || hasWithin {
 		handler = rejectTextPseudo(handler)
 	}
 	handler = withErrorHints(handler)

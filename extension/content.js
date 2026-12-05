@@ -614,9 +614,25 @@
   }
 
   // --- CSS selector query with positions ---
-  function queryElements({ selector, limit = 50, frame }) {
+  function queryElements(params) {
+    const { selector, limit = 50, frame } = params;
     const { root: fdoc, off, framePath } = frameCtx(frame);
-    const els = fdoc.querySelectorAll(selector);
+    let els;
+    if (hasTargeting(params) || params.visibleOnly) {
+      // Shared targeting. visibleOnly defaults to false here: query_elements
+      // has always listed hidden matches too, and callers rely on that count.
+      if (!selector && !params.text && !params.textRegex && !params.within) {
+        throw new Error('Provide selector, text, textRegex or within');
+      }
+      els = findTargets(params, fdoc, { visibleOnly: params.visibleOnly === true }).matches;
+      if (params.nth !== undefined && params.nth !== null) {
+        const n = Number(params.nth);
+        els = Number.isInteger(n) && n >= 0 && n < els.length ? [els[n]] : [];
+      }
+    } else {
+      if (!selector) throw new Error('Provide selector, text, textRegex or within');
+      els = fdoc.querySelectorAll(selector);
+    }
     const out = [];
     let i = 0;
     for (const el of els) {
@@ -763,16 +779,209 @@
     );
   }
 
+  // --- Shared element targeting (turboweb-ai5.1) ---
+  // One resolver for click, type_text, fill_input and query_elements. Every
+  // criterion is DATA from the server — a CSS selector, a substring, a regex
+  // source — never code: the regex goes through the RegExp constructor, which
+  // compiles a pattern and cannot run anything.
+  //
+  //   selector     CSS; optional when text/textRegex/within narrow the search
+  //   text         case-insensitive substring of the element's text
+  //   textRegex    regex source, or /source/flags literal form
+  //   visibleOnly  drop hidden matches (default per caller)
+  //   nth          0-based pick among the remaining matches
+  //   within       {selector, text|textRegex}: only elements inside the nearest
+  //                container matching selector whose text matches, e.g. the
+  //                quantity input in the row that mentions a part number.
+
+  const TARGET_KEYS = ['text', 'textRegex', 'within', 'nth'];
+
+  // Default candidates when a field is targeted by label/within without a
+  // selector.
+  const EDITABLE_SELECTOR = 'input:not([type=hidden]),textarea,select,' +
+    '[contenteditable=""],[contenteditable="true"]';
+
+  // True when the call uses anything beyond a plain selector.
+  function hasTargeting(p) {
+    return !!p && TARGET_KEYS.some((k) => p[k] !== undefined && p[k] !== null && p[k] !== '');
+  }
+
+  // Shown on screen: offsetParent covers display:none ancestors; fixed-position
+  // elements always have offsetParent=null, so check their style and box.
+  function isShown(el) {
+    if (el.offsetParent !== null && el.offsetParent !== undefined) return true;
+    if (!el.isConnected) return false;
+    const st = gcs(el);
+    if (st.display === 'none' || st.visibility === 'hidden') return false;
+    if (st.position === 'fixed' || el.offsetParent === undefined) {
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    }
+    return false;
+  }
+
+  function compileTextRegex(src) {
+    if (src instanceof RegExp) return src;
+    const s = String(src);
+    const lit = /^\/(.*)\/([dgimsuvy]*)$/s.exec(s);
+    try {
+      // 'g'/'y' make .test() stateful across calls — strip them.
+      return lit ? new RegExp(lit[1], lit[2].replace(/[gy]/g, '')) : new RegExp(s);
+    } catch (e) {
+      throw new Error(`textRegex ${JSON.stringify(s)} is not a valid regular expression: ${e.message}`);
+    }
+  }
+
+  const normWS = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+
+  // The text a person would use to name an element. Form fields have no text
+  // content worth matching (a <select>'s is every option), so they are named
+  // by their label, aria-label, placeholder or title; button-like inputs by
+  // their value.
+  function targetText(el) {
+    const tag = el.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+      const type = (el.type || '').toLowerCase();
+      const parts = [labelFor(el), el.getAttribute('aria-label'),
+        el.getAttribute('placeholder'), el.getAttribute('title')];
+      if (tag === 'INPUT' && /^(button|submit|reset)$/.test(type)) parts.unshift(el.value);
+      return normWS(parts.filter(Boolean).join(' '));
+    }
+    const t = normWS(el.innerText !== undefined ? el.innerText : el.textContent);
+    return t || normWS(el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('title')));
+  }
+
+  // Build a predicate from {text, textRegex}; null when neither is given.
+  function textMatcher({ text, textRegex } = {}) {
+    if (textRegex !== undefined && textRegex !== null && textRegex !== '') {
+      const re = compileTextRegex(textRegex);
+      return (el) => re.test(targetText(el));
+    }
+    if (text !== undefined && text !== null && text !== '') {
+      const needle = normWS(text).toLowerCase();
+      return (el) => targetText(el).toLowerCase().includes(needle);
+    }
+    return null;
+  }
+
+  // Keep only the innermost elements: drop any that contains another kept one.
+  // "Element with text X" means the tightest box around X, not every ancestor
+  // up to <html> whose textContent also includes it.
+  function innermost(els) {
+    const set = new Set(els);
+    return els.filter((el) => {
+      for (const other of set) if (other !== el && el.contains(other)) return false;
+      return true;
+    });
+  }
+
+  function describeTarget(p) {
+    const bits = [];
+    if (p.selector) bits.push(`selector ${JSON.stringify(p.selector)}`);
+    if (p.text) bits.push(`text ${JSON.stringify(p.text)}`);
+    if (p.textRegex) bits.push(`textRegex ${JSON.stringify(String(p.textRegex))}`);
+    if (p.within) {
+      const w = p.within;
+      const wt = w.textRegex ? ` with textRegex ${JSON.stringify(String(w.textRegex))}`
+        : w.text ? ` with text ${JSON.stringify(w.text)}` : '';
+      bits.push(`within ${JSON.stringify(w.selector || '*')}${wt}`);
+    }
+    return bits.join(', ') || '(nothing)';
+  }
+
+  // Resolve every element matching the targeting params under root, in
+  // document order. Returns { matches, total, hidden } where total counts
+  // candidates before the visibility filter. Throws on bad input only.
+  function findTargets(p, root = document, { defaultSelector = '*', visibleOnly = true } = {}) {
+    const selector = p.selector || defaultSelector;
+    const match = textMatcher(p);
+
+    let scopes = [root];
+    if (p.within) {
+      const w = typeof p.within === 'object' ? p.within : { selector: String(p.within) };
+      if (!w.selector && !w.text && !w.textRegex) throw new Error('within needs a selector, text or textRegex');
+      const wMatch = textMatcher(w);
+      let containers = Array.from(root.querySelectorAll(w.selector || '*'));
+      if (wMatch) containers = containers.filter(wMatch);
+      // The nearest container: a <table> that contains the row also contains
+      // the text, so without this "within tr" would leak into sibling rows of
+      // an enclosing table row.
+      scopes = innermost(containers);
+      if (!scopes.length) {
+        return { matches: [], total: 0, hidden: 0, noScope: true };
+      }
+    }
+
+    const seen = new Set();
+    let cands = [];
+    for (const scope of scopes) {
+      for (const el of scope.querySelectorAll(selector)) {
+        if (!seen.has(el)) { seen.add(el); cands.push(el); }
+      }
+    }
+    if (match) {
+      cands = cands.filter(match);
+      // Without a selector, "*" matches every ancestor of the text too.
+      if (!p.selector) cands = innermost(cands);
+    }
+    const total = cands.length;
+    let hidden = 0;
+    if (visibleOnly) {
+      const shown = cands.filter(isShown);
+      hidden = total - shown.length;
+      cands = shown;
+    }
+    return { matches: cands, total, hidden };
+  }
+
+  // Resolve exactly one element. With only a selector this behaves like
+  // resolveVisible (prefer the first visible match, explain when all are
+  // hidden) so existing calls keep their results and error messages.
+  function resolveElement(p, root = document, { defaultSelector = '*', visibleOnly } = {}) {
+    if (!p.selector && !hasTargeting(p)) throw new Error('Provide selector, text, textRegex or within');
+    if (!hasTargeting(p) && p.visibleOnly !== false) {
+      const { el, hiddenSkipped } = resolveVisible(p.selector, root);
+      return { el, count: 1, hiddenSkipped };
+    }
+    const vis = p.visibleOnly !== undefined ? p.visibleOnly !== false : (visibleOnly !== undefined ? visibleOnly : true);
+    const { matches, total, hidden, noScope } = findTargets(p, root, { defaultSelector, visibleOnly: vis });
+    const what = describeTarget({ ...p, selector: p.selector || (defaultSelector !== '*' ? defaultSelector : '') });
+    if (noScope) throw new Error(`Element not found: no container matched ${describeTarget({ within: p.within })}`);
+    if (!matches.length) {
+      if (total > 0 && hidden === total) {
+        throw new Error(`Element not found: ${total} element(s) matched ${what} but all are hidden. ` +
+          'Pass visibleOnly:false to target hidden elements.');
+      }
+      throw new Error(`Element not found: nothing matched ${what}`);
+    }
+    const nth = p.nth === undefined || p.nth === null ? 0 : Number(p.nth);
+    if (!Number.isInteger(nth) || nth < 0) throw new Error(`nth must be a non-negative integer, got ${p.nth}`);
+    if (nth >= matches.length) {
+      throw new Error(`nth=${nth} is out of range: ${matches.length} element(s) matched ${what} (nth is 0-based)`);
+    }
+    return { el: matches[nth], count: matches.length, hiddenSkipped: hidden };
+  }
+
+  // Human-readable note for a resolution that skipped or chose among matches.
+  function targetNote(res, verb) {
+    const parts = [];
+    if (res.hiddenSkipped > 0) parts.push(`Skipped ${res.hiddenSkipped} hidden duplicate(s)`);
+    if (res.count > 1) parts.push(`${res.count} elements matched`);
+    if (!parts.length) return null;
+    return `${parts.join('; ')} — ${verb} ${res.el.id ? '#' + res.el.id : sel(res.el)}`;
+  }
+
   // --- Click ---
-  function clickElement({ selector, x, y, frame }) {
+  function clickElement(params) {
+    const { selector, x, y, frame } = params;
     let el;
     let selectorNote = null;
     let off = { x: 0, y: 0 }, framePath = '';
-    if (selector) {
+    if (selector || hasTargeting(params)) {
       const ctx = frameCtx(frame); off = ctx.off; framePath = ctx.framePath;
-      const { el: resolved, hiddenSkipped } = resolveVisible(selector, ctx.root);
-      el = resolved;
-      if (hiddenSkipped > 0) selectorNote = `Skipped ${hiddenSkipped} hidden duplicate(s) — used ${el.id ? '#' + el.id : sel(el)}`;
+      const res = resolveElement(params, ctx.root);
+      el = res.el;
+      selectorNote = targetNote(res, 'used');
     } else if (x !== undefined && y !== undefined) {
       // Hit-test descends through same-origin iframes — a coordinate click no
       // longer stops at the <iframe> wrapper and lands on the real leaf element.
@@ -938,13 +1147,20 @@
   }
 
   // --- Type text ---
-  function typeText({ selector, text, clear = false, pressEnter = false, frame }) {
+  function typeText(params) {
+    const { selector, text, clear = false, pressEnter = false, frame } = params;
     let el, selectorNote = null;
     const ctx = frameCtx(frame);
-    if (selector) {
-      const { el: resolved, hiddenSkipped } = resolveVisible(selector, ctx.root);
-      el = resolved;
-      if (hiddenSkipped > 0) selectorNote = `Skipped ${hiddenSkipped} hidden duplicate(s) — typed into ${el.id ? '#' + el.id : sel(el)}`;
+    // `text` is what to type, so type_text names its field matcher
+    // targetText/targetTextRegex (matched against label, placeholder…).
+    const target = {
+      selector, text: params.targetText, textRegex: params.targetTextRegex,
+      within: params.within, nth: params.nth, visibleOnly: params.visibleOnly,
+    };
+    if (selector || hasTargeting(target)) {
+      const res = resolveElement(target, ctx.root, { defaultSelector: EDITABLE_SELECTOR });
+      el = res.el;
+      selectorNote = targetNote(res, 'typed into');
     } else {
       el = ctx.root.activeElement;
       if (!el) throw new Error('No active element to type into');
@@ -1023,9 +1239,13 @@
   // delta, dispatches input+change events, and verifies the value stuck.
   // Works for <input>, <textarea>, and <select>. Use type_text for
   // contenteditable hosts (CKEditor, Quill, etc.).
-  function fillInput({ selector, value, frame }) {
+  function fillInput(params) {
+    const { value, frame } = params;
     const ctx = frameCtx(frame);
-    const { el, hiddenSkipped } = resolveVisible(selector, ctx.root);
+    // Without a selector, text/within pick a field by its label or row:
+    // e.g. {within:{selector:'tr', text:'200-SSQ12501SD'}} → that row's input.
+    const res = resolveElement(params, ctx.root, { defaultSelector: EDITABLE_SELECTOR });
+    const { el } = res;
     const tag = el.tagName;
     const ownerWin = (el.ownerDocument && el.ownerDocument.defaultView) || window;
     if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
@@ -1042,7 +1262,8 @@
       el.dispatchEvent(new Event('change', { bubbles: true }));
       const stuck = el.value === value;
       const out = { filled: stuck, selector: sel(el), id: el.id || null, value: el.value };
-      if (hiddenSkipped > 0) out.note = `Skipped ${hiddenSkipped} hidden duplicate(s) — filled ${el.id ? '#' + el.id : sel(el)}`;
+      const note = targetNote(res, 'filled');
+      if (note) out.note = note;
       return out;
     }
 
@@ -1056,7 +1277,8 @@
 
     const stuck = el.value === value;
     const out = { filled: stuck, selector: sel(el), id: el.id || null, value: el.value };
-    if (hiddenSkipped > 0) out.note = `Skipped ${hiddenSkipped} hidden duplicate(s) — filled ${el.id ? '#' + el.id : sel(el)}`;
+    const note = targetNote(res, 'filled');
+    if (note) out.note = note;
     if (!stuck) {
       out.hint =
         `Value did not stick — the field may be disabled, capped by maxlength, ` +
@@ -2809,11 +3031,27 @@
       return clientLabel.split('/').pop();
     }
 
+    // The element a synthetic action will hit, for the cursor animation:
+    // the shared resolver when the call uses text/within/nth targeting, else
+    // the plain selector. Best effort — a miss just skips the animation.
+    function locateForCursor(action, params) {
+      const t = action === 'type_text'
+        ? { selector: params.selector, text: params.targetText, textRegex: params.targetTextRegex,
+          within: params.within, nth: params.nth, visibleOnly: params.visibleOnly }
+        : params;
+      try {
+        if (!hasTargeting(t)) return t.selector ? document.querySelector(t.selector) : null;
+        if (params.frame) return null; // resolved inside the frame, not here
+        const def = action === 'click' ? '*' : EDITABLE_SELECTOR;
+        return resolveElement(t, document, { defaultSelector: def }).el;
+      } catch { return null; }
+    }
+
     function resolveTarget(action, params) {
       if (!params) return null;
       if (action === 'click' || action === 'cdp_click') {
-        if (params.selector) {
-          const el = document.querySelector(params.selector);
+        if (params.selector || (action === 'click' && hasTargeting(params))) {
+          const el = action === 'click' ? locateForCursor(action, params) : document.querySelector(params.selector);
           if (el) {
             const r = el.getBoundingClientRect();
             return { el, x: r.left + r.width / 2, y: r.top + r.height / 2, bbox: r };
@@ -2823,8 +3061,8 @@
           return { x: params.x, y: params.y };
         }
       }
-      if ((action === 'type_text' || action === 'fill_input') && params.selector) {
-        const el = document.querySelector(params.selector);
+      if (action === 'type_text' || action === 'fill_input') {
+        const el = locateForCursor(action, params);
         if (el) {
           const r = el.getBoundingClientRect();
           return { el, x: r.left + Math.min(20, r.width / 4), y: r.top + r.height / 2, bbox: r, type: 'type' };

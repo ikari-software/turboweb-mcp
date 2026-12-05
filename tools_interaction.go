@@ -12,14 +12,16 @@ import (
 func registerInteractionTools(s *server.MCPServer) {
 	// --- click ---
 	addTool(s,
-		mcp.NewTool("click",
+		withTargeting(elementTargeting, mcp.NewTool("click",
 			mcp.WithDescription(
-				"Click an element. Prefer selector over coordinates — selectors are "+
-					"stable across scrolls and reflows. Use x,y only when a selector "+
-					"isn't available (canvas, dynamic overlay, etc.).\n\n"+
+				"Click an element. Prefer selector/text over coordinates — they are "+
+					"stable across scrolls and reflows. Use x,y only when neither "+
+					"applies (canvas, dynamic overlay, etc.).\n\n"+
+					"Targeting by text: pass text (substring) or textRegex, optionally with a selector "+
+					"(selector \"button\" + text \"Get Datasheet\"), nth to pick among matches, and "+
+					"within to stay inside one row/card (within:{selector:\"tr\", text:\"KSA0M211\"}). "+
+					"There is no :contains() in CSS — it is jQuery syntax and the browser rejects it.\n\n"+
 					"CSS selector tips:\n"+
-					"  • by visible text: call find_text first; each match returns a CSS selector to pass here. "+
-					"There is no :contains() in CSS — it is jQuery syntax and the browser rejects it.\n"+
 					"  • by label:      button[aria-label=\"Submit\"]\n"+
 					"  • input by name: input[name=\"fieldname\"] — brackets in quoted values are valid CSS\n"+
 					"  • input by placeholder: input[placeholder=\"Email address\"]\n"+
@@ -30,26 +32,27 @@ func registerInteractionTools(s *server.MCPServer) {
 					"Dispatches full pointer+mouse event sequence and focuses the nearest focusable "+
 					"ancestor. Use cdp_click for isTrusted-guarded handlers (MUI dropdowns, etc.).",
 			),
-			mcp.WithString("selector", mcp.Description("CSS selector of element to click. Preferred over x,y.")),
+			mcp.WithString("selector", mcp.Description("CSS selector of element to click. Preferred over x,y. Optional when text/textRegex/within is given.")),
 			mcp.WithNumber("x", mcp.Description("X viewport coordinate (use when no selector applies)")),
 			mcp.WithNumber("y", mcp.Description("Y viewport coordinate (pair with x)")),
 			tabIDParam(),
 			frameOpt(),
-		),
+		)),
 		passThrough("click"),
 	)
 
 	// --- type_text ---
 	addTool(s,
-		mcp.NewTool("type_text",
-			mcp.WithDescription("Type text into an element. Uses insertText command so it works with React, Vue, and other frameworks. Can clear existing text first."),
+		withTargeting(typeTargeting, mcp.NewTool("type_text",
+			mcp.WithDescription("Type text into an element. Uses insertText command so it works with React, Vue, and other frameworks. Can clear existing text first. "+
+				"Pick the field by selector, or by targetText/targetTextRegex (matched against its label, placeholder or aria-label), nth and within; omit all of them to type into the focused element."),
 			mcp.WithString("text", mcp.Required(), mcp.Description("Text to type")),
 			mcp.WithString("selector", mcp.Description("CSS selector (omit for focused element)")),
 			mcp.WithBoolean("clear", mcp.Description("Clear existing text first (default false)")),
 			mcp.WithBoolean("pressEnter", mcp.Description("Press Enter after typing (default false)")),
 			tabIDParam(),
 			frameOpt(),
-		),
+		)),
 		passThrough("type_text"),
 	)
 
@@ -203,7 +206,7 @@ func registerInteractionTools(s *server.MCPServer) {
 
 	// --- fill_input ---
 	addTool(s,
-		mcp.NewTool("fill_input",
+		withTargeting(elementTargeting, mcp.NewTool("fill_input",
 			mcp.WithDescription(
 				"Fill a form field (input, textarea, or select) with a value. "+
 					"React-compatible: uses the native prototype value setter so React's "+
@@ -213,17 +216,21 @@ func registerInteractionTools(s *server.MCPServer) {
 					"Returns {filled, value, id} and a note when hidden duplicates were skipped.\n\n"+
 					"Use this instead of type_text for <input>/<textarea>/<select>. "+
 					"For contenteditable rich-text editors (CKEditor, Quill, ProseMirror), "+
-					"use type_text or execute_js with the editor's own API.",
+					"use type_text or execute_js with the editor's own API.\n\n"+
+					"Without a selector, text/textRegex pick the field by its label, placeholder or "+
+					"aria-label, and within picks it by the row or card it sits in: "+
+					"{within:{selector:\"tr\", text:\"200-SSQ12501SD\"}} fills the input in that row.",
 			),
-			mcp.WithString("selector", mcp.Required(), mcp.Description(
+			mcp.WithString("selector", mcp.Description(
 				"CSS selector for the field. Prefer ID selectors (#field-id) when available. "+
 					"input[name=\"fieldname\"] works but may match hidden duplicates on pages "+
-					"with multiple form variants — the tool picks the visible one automatically.",
+					"with multiple form variants — the tool picks the visible one automatically. "+
+					"Optional when text/textRegex/within is given.",
 			)),
 			mcp.WithString("value", mcp.Required(), mcp.Description("Value to set in the field.")),
 			tabIDParam(),
 			frameOpt(),
-		),
+		)),
 		passThrough("fill_input"),
 	)
 }

@@ -23,8 +23,16 @@ var selectorArgs = []string{"selector", "frame"}
 func rejectTextPseudo(h server.ToolHandlerFunc) server.ToolHandlerFunc {
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		args := req.GetArguments()
+		checked := map[string]any{}
 		for _, name := range selectorArgs {
-			sel, _ := args[name].(string)
+			checked[name] = args[name]
+		}
+		// within.selector (shared targeting) is a CSS selector too.
+		if w, ok := args["within"].(map[string]any); ok {
+			checked["within.selector"] = w["selector"]
+		}
+		for _, name := range append(selectorArgs, "within.selector") {
+			sel, _ := checked[name].(string)
 			if m := textPseudo.FindStringSubmatch(sel); m != nil {
 				return mcp.NewToolResultError(fmt.Sprintf(
 					"%s %q uses :%s(), which is not CSS (it is jQuery/Playwright syntax), so the browser rejects it. "+
