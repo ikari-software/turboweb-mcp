@@ -1790,6 +1790,83 @@ describe('capturePage', () => {
     expect(document.getElementById('t').getAttribute('value')).toBe('old');
   });
 
+  describe('inlineResources (turboweb-ai5.10)', () => {
+    const origFetch = globalThis.fetch;
+    afterEach(() => { globalThis.fetch = origFetch; chrome.runtime.sendMessage.mockReset(); document.head.innerHTML = ''; });
+
+    function resp(body, type, status = 200) {
+      const blob = new Blob([body], { type });
+      return { ok: status < 400, status, headers: { get: (h) => (h.toLowerCase() === 'content-length' ? String(blob.size) : type) }, blob: async () => blob };
+    }
+
+    it('inlines stylesheets, @import, url() fonts and <img> as data: URIs', async () => {
+      const o = location.origin;
+      const files = {
+        [o + '/s/main.css']: resp('@import "base.css" screen; .a{background:url(img/bg.png)} @font-face{src:url("/f/x.woff2")}', 'text/css'),
+        [o + '/s/base.css']: resp('body{color:red}', 'text/css'),
+        [o + '/s/img/bg.png']: resp('PNG', 'image/png'),
+        [o + '/f/x.woff2']: resp('WOFF', 'font/woff2'),
+        [o + '/p.jpg']: resp('JPG', 'image/jpeg'),
+      };
+      globalThis.fetch = vi.fn(async (u, init) => {
+        expect(init.credentials).toBe('include'); // same-origin keeps the session
+        const r = files[u];
+        if (!r) throw new Error('unexpected ' + u);
+        return r;
+      });
+      document.head.innerHTML = '<link rel="stylesheet" href="/s/main.css" media="all">';
+      document.body.innerHTML = '<picture><source srcset="/big.webp"><img src="/p.jpg" srcset="/p.jpg 1x"></picture><div style="background:url(/s/img/bg.png)"></div>';
+
+      const r = await api.capturePage({ scroll: false, inlineResources: true });
+      expect(r.html).not.toContain('<link rel="stylesheet"');
+      expect(r.html).toMatch(/<style media="all" data-turbo-inlined-from="[^"]+main\.css">/);
+      expect(r.html).toContain('@media screen {');
+      expect(r.html).toContain('body{color:red}');
+      expect(r.html).toContain('url("data:image/png;base64,');
+      expect(r.html).toContain('url("data:font/woff2;base64,');
+      expect(r.html).toMatch(/<img src="data:image\/jpeg;base64,[^"]+">/);
+      expect(r.html).not.toContain('<source');
+      expect(r.html).toMatch(/style="background:url\(&quot;data:image\/png/);
+      expect(r.resources).toMatchObject({ css: 2, img: 2, font: 1, failed: 0, skipped: 0 });
+      // bg.png is fetched once even though two places use it.
+      expect(globalThis.fetch.mock.calls.filter(c => c[0].endsWith('bg.png'))).toHaveLength(1);
+    });
+
+    it('enforces per-file and total caps, leaving the original URL', async () => {
+      const o = location.origin;
+      globalThis.fetch = vi.fn(async (u) => resp(u.endsWith('big.png') ? 'x'.repeat(50) : 'xx', 'image/png'));
+      document.body.innerHTML = '<img src="/big.png"><img src="/a.png"><img src="/b.png">';
+      const r = await api.capturePage({ scroll: false, inlineResources: true, maxResourceBytes: 10, maxTotalBytes: 3 });
+      expect(r.html).toContain('src="/big.png"');
+      expect(r.resources.skipped).toBe(2); // big.png over per-file, one of a/b over total
+      expect(r.resources.img).toBe(1);
+      expect(r.resources.bytes).toBeLessThanOrEqual(3);
+      expect(r.resources.failures.map(f => f.reason)).toEqual(expect.arrayContaining(['over maxResourceBytes', 'over maxTotalBytes']));
+    });
+
+    it('asks the background for a cross-origin asset CORS refused', async () => {
+      globalThis.fetch = vi.fn(async () => { throw new TypeError('Failed to fetch'); });
+      chrome.runtime.sendMessage.mockImplementation((msg, cb) => {
+        expect(msg).toMatchObject({ action: '__capture_fetch', url: 'https://cdn.example.net/x.gif' });
+        cb({ b64: btoa('GIF'), contentType: 'image/gif', size: 3 });
+      });
+      document.body.innerHTML = '<img src="https://cdn.example.net/x.gif">';
+      const r = await api.capturePage({ scroll: false, inlineResources: true });
+      expect(globalThis.fetch.mock.calls[0][1].credentials).toBe('omit');
+      expect(r.html).toContain('src="data:image/gif;base64,R0lG"');
+      expect(r.resources.img).toBe(1);
+    });
+
+    it('stripScripts removes scripts and script preloads', async () => {
+      document.head.innerHTML = '<link rel="modulepreload" href="/m.js"><script src="/a.js"></script>';
+      document.body.innerHTML = '<p>x</p><script>1</script>';
+      const r = await api.capturePage({ scroll: false, stripScripts: true });
+      expect(r.html).not.toContain('<script');
+      expect(r.html).not.toContain('modulepreload');
+      expect(r.resources).toBeUndefined();
+    });
+  });
+
   it('is routed by the message handler', async () => {
     document.body.innerHTML = '<p>hi</p>';
     const r = await new Promise((resolve) => {

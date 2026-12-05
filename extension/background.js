@@ -1099,6 +1099,38 @@ chrome.runtime.onMessage.addListener((msg, sender) => {
   // No response needed; other listeners (the action dispatch) handle their own.
 });
 
+// capture_page inlineResources: a content script asks the background to fetch
+// a cross-origin subresource that the page's CORS rules refused it. Only http(s)
+// GETs, only from this extension's own content scripts in a tab, and capped at
+// maxBytes (the content script's per-file cap, hard-limited here too). The
+// response is base64 because runtime messaging is JSON in Chrome.
+const CAPTURE_FETCH_HARD_MAX = 40 * 1024 * 1024;
+
+async function captureFetch(url, maxBytes) {
+  let u;
+  try { u = new URL(url); } catch { throw new Error('bad url'); }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error('only http(s) URLs');
+  const cap = Math.max(1, Math.min(Number(maxBytes) || CAPTURE_FETCH_HARD_MAX, CAPTURE_FETCH_HARD_MAX));
+  const resp = await fetch(u.href, { credentials: 'include' });
+  if (!resp.ok) throw new Error('HTTP ' + resp.status);
+  const len = Number(resp.headers?.get?.('content-length')) || 0;
+  if (len > cap) return { tooLarge: true, size: len };
+  const buf = await resp.arrayBuffer();
+  if (buf.byteLength > cap) return { tooLarge: true, size: buf.byteLength };
+  return { b64: arrayBufferToBase64(buf), contentType: resp.headers?.get?.('content-type') || '', size: buf.byteLength };
+}
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (!msg || msg.action !== '__capture_fetch') return false;
+  if (!sender?.tab || (sender.id && sender.id !== chrome.runtime.id)) {
+    sendResponse({ error: 'not allowed' });
+    return false;
+  }
+  captureFetch(msg.url, msg.maxBytes)
+    .then(sendResponse, (e) => sendResponse({ error: String(e?.message || e) }));
+  return true; // async response
+});
+
 // locateChildFrame asks the parent frame to find the <iframe> matching one
 // selector segment and postMessage a nonce into it; the child acks with its
 // frameId. Returns the child's frameId + the child viewport's origin within the
@@ -2292,7 +2324,13 @@ async function dispatch(action, params) {
       });
 
     case 'capture_page':
-      return await toContent(params.tabId, 'capture_page', { scroll: params.scroll });
+      return await toContent(params.tabId, 'capture_page', {
+        scroll: params.scroll,
+        inlineResources: !!params.inlineResources,
+        stripScripts: !!params.stripScripts,
+        maxResourceBytes: params.maxResourceBytes,
+        maxTotalBytes: params.maxTotalBytes,
+      });
 
     case 'get_page_structure':
       return await toContent(params.tabId, 'get_page_structure', {

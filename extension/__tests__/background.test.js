@@ -51,7 +51,7 @@ beforeAll(() => {
     'pingWS', 'handlePong', 'forceReconnect',
     'resolveTab', 'ensureContentScript', 'toContent', 'resolveFrameId',
     'ensureDebugger', 'cdpSend', 'cdpClick', 'cdpType', 'cdpKey', 'cdpScroll', 'humanGapMs', 'DEFAULT_TYPE_WPM',
-    'setInputFiles', 'interceptFileChooser', 'fetchFileGrants', 'dragDropFile', 'arrayBufferToBase64',
+    'setInputFiles', 'interceptFileChooser', 'fetchFileGrants', 'dragDropFile', 'arrayBufferToBase64', 'captureFetch',
     'checkNative', 'resizeNative', 'resizeLocal', 'dataUrlToBlob', 'screenshot',
     'executeJsMain', 'adaptScript', 'dispatch', 'explainError', 'getSessionId',
     'ensureApproved', 'takeClient', 'settleApproval', 'handleApprovalMessage', 'approvals',
@@ -810,6 +810,40 @@ describe('file tools: frames and extension-fetched bytes', () => {
     } finally {
       chrome.debugger = dbg;
     }
+  });
+});
+
+// ============================================================
+// capture_page inlineResources: background fetch (turboweb-ai5.10)
+// ============================================================
+describe('captureFetch', () => {
+  function r(bytes, { status = 200, type = 'image/png', len } = {}) {
+    return { ok: status < 400, status, headers: { get: (h) => (h === 'content-length' ? (len != null ? String(len) : null) : type) },
+      arrayBuffer: async () => new Uint8Array(bytes).buffer };
+  }
+  it('fetches with credentials and returns base64', async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue(r([71, 73, 70]));
+    const out = await api.captureFetch('https://cdn.example/x.gif', 100);
+    expect(globalThis.fetch).toHaveBeenCalledWith('https://cdn.example/x.gif', { credentials: 'include' });
+    expect(out).toEqual({ b64: 'R0lG', contentType: 'image/png', size: 3 });
+  });
+  it('refuses non-http URLs', async () => {
+    await expect(api.captureFetch('file:///etc/passwd', 100)).rejects.toThrow(/http/);
+  });
+  it('reports tooLarge from content-length or body size', async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue(r([1, 2, 3], { len: 999 }));
+    expect(await api.captureFetch('https://a/x', 10)).toEqual({ tooLarge: true, size: 999 });
+    globalThis.fetch = vi.fn().mockResolvedValue(r([1, 2, 3]));
+    expect(await api.captureFetch('https://a/x', 2)).toEqual({ tooLarge: true, size: 3 });
+  });
+  it('answers __capture_fetch only for content scripts in a tab', async () => {
+    const bad = vi.fn();
+    chrome.runtime.onMessage._fire({ action: '__capture_fetch', url: 'https://a/x' }, { id: chrome.runtime.id }, bad);
+    expect(bad).toHaveBeenCalledWith({ error: 'not allowed' });
+    globalThis.fetch = vi.fn().mockResolvedValue(r([1]));
+    const reply = await new Promise((resolve) => chrome.runtime.onMessage._fire(
+      { action: '__capture_fetch', url: 'https://a/x', maxBytes: 10 }, { id: chrome.runtime.id, tab: { id: 1 } }, resolve));
+    expect(reply.b64).toBe('AQ==');
   });
 });
 

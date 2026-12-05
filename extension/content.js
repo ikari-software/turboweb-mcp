@@ -1103,7 +1103,8 @@
   // Runs in the user's real session, so logged-in and challenge-cleared pages
   // come out as the user sees them. Serializes a clone so the live page is
   // untouched, carrying over state that outerHTML alone would lose.
-  async function capturePage({ scroll = true } = {}) {
+  async function capturePage({ scroll = true, inlineResources = false, stripScripts = false,
+    maxResourceBytes, maxTotalBytes } = {}) {
     if (scroll) {
       const sleep = (ms) => new Promise(r => setTimeout(r, ms));
       const startY = window.scrollY;
@@ -1150,9 +1151,243 @@
           break;
       }
     }
+    if (stripScripts) {
+      clone.querySelectorAll('script, link[rel~="modulepreload"], link[rel~="preload"][as="script"]')
+        .forEach(n => n.remove());
+    }
+    let resources;
+    if (inlineResources) {
+      resources = await inlineCaptureResources(clone, { maxResourceBytes, maxTotalBytes });
+    }
     const dt = document.doctype ? new XMLSerializer().serializeToString(document.doctype) : '';
     const html = dt + clone.outerHTML;
-    return { url: location.href, title: document.title, html, length: html.length };
+    const out = { url: location.href, title: document.title, html, length: html.length };
+    if (resources) out.resources = resources;
+    return out;
+  }
+
+  // --- capture_page inlineResources ---
+  // Fetches stylesheets (following @import), CSS url() targets (images,
+  // fonts), <img> current sources and icons with the page's session, and
+  // inlines them as data: URIs so the capture renders offline. Fetching is
+  // fixed code over URLs taken from the page; nothing server-sent runs.
+  // Same-origin requests carry cookies. A cross-origin request the page's
+  // CORS rules refuse is retried by the background script, which has host
+  // permissions. Each file and the total are capped; anything over a cap is
+  // left as its original URL and counted in `skipped`.
+  const CAPTURE_DEFAULT_MAX_RESOURCE = 5 * 1024 * 1024;
+  const CAPTURE_DEFAULT_MAX_TOTAL = 25 * 1024 * 1024;
+  const CAPTURE_HARD_MAX_TOTAL = 40 * 1024 * 1024; // runtime messages top out at 64 MiB of JSON
+  const CAPTURE_MAX_IMPORT_DEPTH = 4;
+  const CAPTURE_CONCURRENCY = 6;
+
+  function blobToDataUrl(blob) {
+    return new Promise((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = () => resolve(r.result);
+      r.onerror = () => reject(r.error || new Error('read failed'));
+      r.readAsDataURL(blob);
+    });
+  }
+
+  function blobToText(blob) {
+    return new Promise((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = () => resolve(String(r.result || ''));
+      r.onerror = () => reject(r.error || new Error('read failed'));
+      r.readAsText(blob);
+    });
+  }
+
+  function captureFetchViaBackground(url, maxBytes) {
+    return new Promise((resolve, reject) => {
+      try {
+        chrome.runtime.sendMessage({ action: '__capture_fetch', url, maxBytes }, (resp) => {
+          const le = chrome.runtime.lastError;
+          if (le) return reject(new Error(le.message));
+          if (!resp || resp.error) return reject(new Error(resp?.error || 'no response'));
+          if (resp.tooLarge) return resolve({ tooLarge: true, size: resp.size });
+          const bin = atob(resp.b64 || '');
+          const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+          resolve({ blob: new Blob([bytes], { type: resp.contentType || '' }) });
+        });
+      } catch (e) { reject(e); }
+    });
+  }
+
+  function createCaptureInliner({ maxResourceBytes, maxTotalBytes } = {}) {
+    const perFile = Math.max(1, Math.min(Number(maxResourceBytes) || CAPTURE_DEFAULT_MAX_RESOURCE, CAPTURE_HARD_MAX_TOTAL));
+    const total = Math.max(1, Math.min(Number(maxTotalBytes) || CAPTURE_DEFAULT_MAX_TOTAL, CAPTURE_HARD_MAX_TOTAL));
+    const stats = { css: 0, img: 0, font: 0, other: 0, bytes: 0, skipped: 0, failed: 0,
+      maxResourceBytes: perFile, maxTotalBytes: total, failures: [] };
+    const cache = new Map(); // url -> Promise<Blob|null>
+    const note = (url, reason) => {
+      if (stats.failures.length < 25) stats.failures.push({ url: String(url).slice(0, 300), reason });
+    };
+
+    async function fetchBlob(url) {
+      const sameOrigin = new URL(url).origin === location.origin;
+      let resp = null;
+      try {
+        resp = await fetch(url, { credentials: sameOrigin ? 'include' : 'omit' });
+      } catch (e) {
+        if (sameOrigin) throw e;
+      }
+      if (resp && resp.ok) {
+        const len = Number(resp.headers?.get?.('content-length')) || 0;
+        if (len > perFile) return { tooLarge: true, size: len };
+        return { blob: await resp.blob() };
+      }
+      if (resp && !resp.ok) throw new Error('HTTP ' + resp.status);
+      // Cross-origin and refused by CORS: let the background fetch it.
+      return await captureFetchViaBackground(url, perFile);
+    }
+
+    // get resolves a URL to a Blob within the caps, or null (counted).
+    function get(url) {
+      if (cache.has(url)) return cache.get(url);
+      const p = (async () => {
+        try {
+          const r = await fetchBlob(url);
+          if (r.tooLarge || r.blob.size > perFile) {
+            stats.skipped++; note(url, 'over maxResourceBytes'); return null;
+          }
+          if (stats.bytes + r.blob.size > total) {
+            stats.skipped++; note(url, 'over maxTotalBytes'); return null;
+          }
+          stats.bytes += r.blob.size;
+          return r.blob;
+        } catch (e) {
+          stats.failed++; note(url, String(e?.message || e).slice(0, 200)); return null;
+        }
+      })();
+      cache.set(url, p);
+      return p;
+    }
+
+    function absolutize(raw, base) {
+      const u = String(raw || '').trim();
+      if (!u || /^(data|blob|about|javascript):/i.test(u) || u.startsWith('#')) return null;
+      try {
+        const abs = new URL(u, base);
+        return /^https?:$/.test(abs.protocol) ? abs.href : null;
+      } catch { return null; }
+    }
+
+    function kindOf(blob, fallback) {
+      const t = (blob.type || '').toLowerCase();
+      if (t.startsWith('image/')) return 'img';
+      if (t.startsWith('font/') || /woff|truetype|opentype|font/.test(t)) return 'font';
+      return fallback;
+    }
+
+    const counted = new Set(); // stats count distinct files, not uses
+    async function dataUrlFor(url, fallbackKind) {
+      const blob = await get(url);
+      if (!blob) return null;
+      if (!counted.has(url)) { counted.add(url); stats[kindOf(blob, fallbackKind)]++; }
+      return await blobToDataUrl(blob);
+    }
+
+    // rewriteCss inlines @import (recursively) and url() targets.
+    async function rewriteCss(text, base, depth = 0) {
+      let css = String(text || '');
+      const importRe = /@import\s+(?:url\(\s*(['"]?)([^'")]+)\1\s*\)|(['"])([^'"]+)\3)([^;]*);/gi;
+      const imports = [];
+      css.replace(importRe, (m, _q1, u1, _q2, u2, media) => { imports.push({ m, url: u1 || u2, media: (media || '').trim() }); return m; });
+      for (const imp of imports) {
+        const abs = absolutize(imp.url, base);
+        if (!abs || depth >= CAPTURE_MAX_IMPORT_DEPTH) continue;
+        const blob = await get(abs);
+        if (!blob) continue;
+        stats.css++;
+        let inner = await rewriteCss(await blobToText(blob), abs, depth + 1);
+        if (imp.media) inner = '@media ' + imp.media + ' {\n' + inner + '\n}';
+        css = css.replace(imp.m, () => inner);
+      }
+      const urlRe = /url\(\s*(['"]?)([^'")]+)\1\s*\)/gi;
+      const found = new Map();
+      css.replace(urlRe, (m, _q, u) => { found.set(m, u); return m; });
+      const entries = [...found.entries()];
+      const replaced = new Map();
+      await pool(entries, async ([m, u]) => {
+        const abs = absolutize(u, base);
+        if (!abs) return;
+        const d = await dataUrlFor(abs, 'other');
+        if (d) replaced.set(m, 'url("' + d + '")');
+      });
+      if (replaced.size) css = css.replace(urlRe, (m) => replaced.get(m) || m);
+      return css;
+    }
+
+    return { get, dataUrlFor, rewriteCss, absolutize, stats };
+  }
+
+  async function pool(items, worker, n = CAPTURE_CONCURRENCY) {
+    let i = 0;
+    const run = async () => { while (i < items.length) { const it = items[i++]; await worker(it); } };
+    await Promise.all(Array.from({ length: Math.min(n, items.length) }, run));
+  }
+
+  async function inlineCaptureResources(clone, opts) {
+    const inl = createCaptureInliner(opts);
+    const base = document.baseURI;
+
+    // 1. External stylesheets -> <style>.
+    const links = [...clone.querySelectorAll('link[rel~="stylesheet"][href]')];
+    await pool(links, async (link) => {
+      const abs = inl.absolutize(link.getAttribute('href'), base);
+      if (!abs) return;
+      const blob = await inl.get(abs);
+      if (!blob) return;
+      inl.stats.css++;
+      const style = document.createElement('style');
+      if (link.media) style.setAttribute('media', link.media);
+      style.setAttribute('data-turbo-inlined-from', abs);
+      style.textContent = await inl.rewriteCss(await blobToText(blob), abs);
+      link.replaceWith(style);
+    });
+
+    // 2. <style> blocks and style="" attributes.
+    for (const st of clone.querySelectorAll('style:not([data-turbo-inlined-from])')) {
+      if (/url\(|@import/i.test(st.textContent)) st.textContent = await inl.rewriteCss(st.textContent, base);
+    }
+    const styled = [...clone.querySelectorAll('[style*="url("]')];
+    await pool(styled, async (el) => {
+      el.setAttribute('style', await inl.rewriteCss(el.getAttribute('style'), base));
+    });
+
+    // 3. <img>: inline what the browser actually shows (currentSrc), then
+    //    drop srcset/<source> so a viewer can't pick a different candidate.
+    const liveImgs = document.documentElement.querySelectorAll('img');
+    const cloneImgs = clone.querySelectorAll('img');
+    const pairs = [];
+    for (let i = 0; i < liveImgs.length && i < cloneImgs.length; i++) pairs.push([liveImgs[i], cloneImgs[i]]);
+    await pool(pairs, async ([live, c]) => {
+      const abs = inl.absolutize(live.currentSrc || live.src, base);
+      if (!abs) return;
+      const d = await inl.dataUrlFor(abs, 'img');
+      if (!d) return;
+      c.setAttribute('src', d);
+      c.removeAttribute('srcset');
+      c.removeAttribute('sizes');
+      c.removeAttribute('loading');
+      if (c.parentElement?.tagName === 'PICTURE') {
+        c.parentElement.querySelectorAll('source').forEach(srcEl => srcEl.remove());
+      }
+    });
+
+    // 4. Icons.
+    const icons = [...clone.querySelectorAll('link[rel~="icon"][href], link[rel~="apple-touch-icon"][href]')];
+    await pool(icons, async (l) => {
+      const abs = inl.absolutize(l.getAttribute('href'), base);
+      if (!abs) return;
+      const d = await inl.dataUrlFor(abs, 'img');
+      if (d) l.setAttribute('href', d);
+    });
+
+    return inl.stats;
   }
 
   function getHTML({ selector, outer = false, maxDepth = 0, maxLength = 200000, frame }) {

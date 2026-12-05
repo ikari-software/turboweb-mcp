@@ -151,8 +151,16 @@ func registerDomTools(s *server.MCPServer) {
 			mcp.WithDescription("Capture the page's full rendered DOM from the user's real browser session "+
 				"(logged-in, past bot challenges) to a local .html file and return its path; the HTML itself "+
 				"is not returned. Scrolls first so lazy content loads, keeps live form values (never passwords), "+
-				"turns canvases into images. Hand the path to an archiver such as ffsync-mcp page_archive_file."),
+				"turns canvases into images. Hand the path to an archiver such as ffsync-mcp page_archive_file. "+
+				"With inlineResources the file is self-contained: stylesheets (and their @import), CSS url() "+
+				"images and fonts, <img> current sources and icons are fetched with the page's session and "+
+				"inlined as data: URIs, within per-file and total byte caps; the result's `resources` counts "+
+				"what was inlined, skipped (over a cap) and failed."),
 			mcp.WithBoolean("scroll", mcp.Description("Scroll through the page first to trigger lazy loading (default true)")),
+			mcp.WithBoolean("inlineResources", mcp.Description("Inline stylesheets, images and fonts as data: URIs so the file renders offline (default false)")),
+			mcp.WithBoolean("stripScripts", mcp.Description("Remove <script> elements and script preloads from the capture (default false)")),
+			mcp.WithNumber("maxResourceBytes", mcp.Description("With inlineResources: skip any single file larger than this (default 5 MB)")),
+			mcp.WithNumber("maxTotalBytes", mcp.Description("With inlineResources: stop inlining once this many bytes are inlined (default 25 MB, max 40 MB)")),
 			mcp.WithString("path", mcp.Description("Output file (default: a new file under the system temp dir)")),
 			tabIDParam(),
 		),
@@ -370,14 +378,19 @@ func handleCapturePage(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToo
 			params[k] = v
 		}
 	}
-	raw, err := send("capture_page", params, 120000)
+	timeout := 120000
+	if toBool(args["inlineResources"]) {
+		timeout = 240000 // fetching every subresource can take a while
+	}
+	raw, err := send("capture_page", params, timeout)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 	var page struct {
-		URL   string `json:"url"`
-		Title string `json:"title"`
-		HTML  string `json:"html"`
+		URL       string          `json:"url"`
+		Title     string          `json:"title"`
+		HTML      string          `json:"html"`
+		Resources json.RawMessage `json:"resources"`
 	}
 	if err := json.Unmarshal(raw, &page); err != nil || page.HTML == "" {
 		return mcp.NewToolResultError("capture_page: extension returned no DOM"), nil
@@ -393,7 +406,11 @@ func handleCapturePage(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToo
 	if err := os.WriteFile(path, []byte(page.HTML), 0o600); err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
-	out, _ := json.Marshal(map[string]any{"path": path, "url": page.URL, "title": page.Title, "bytes": len(page.HTML)})
+	result := map[string]any{"path": path, "url": page.URL, "title": page.Title, "bytes": len(page.HTML)}
+	if len(page.Resources) > 0 && string(page.Resources) != "null" {
+		result["resources"] = page.Resources
+	}
+	out, _ := json.Marshal(result)
 	return mcp.NewToolResultText(string(out)), nil
 }
 

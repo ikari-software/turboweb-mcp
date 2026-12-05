@@ -250,3 +250,42 @@ func TestFileGrantsFor_RejectsOverCap(t *testing.T) {
 		t.Errorf("want byte-limit error, got %v", err)
 	}
 }
+
+// --- capture_page inlineResources (turboweb-ai5.10) ---
+
+func TestHandleCapturePage_ForwardsInlineOptionsAndReportsResources(t *testing.T) {
+	var gotParams map[string]any
+	handler := func(msg map[string]any) map[string]any {
+		gotParams, _ = msg["params"].(map[string]any)
+		return map[string]any{"result": map[string]any{
+			"url": "https://x.test/", "title": "X", "html": "<html><body>hi</body></html>",
+			"resources": map[string]any{"css": 2, "img": 5, "skipped": 1},
+		}}
+	}
+	out := filepath.Join(t.TempDir(), "cap.html")
+	withMockBrowser(t, handler, func() {
+		res, err := handleCapturePage(context.Background(), reqWith(map[string]any{
+			"inlineResources": true, "maxTotalBytes": 1000, "stripScripts": true, "path": out,
+		}))
+		if err != nil || res.IsError {
+			t.Fatalf("err=%v res=%v", err, res)
+		}
+		var got map[string]any
+		if err := json.Unmarshal([]byte(extractText(t, res)), &got); err != nil {
+			t.Fatal(err)
+		}
+		r, _ := got["resources"].(map[string]any)
+		if r["img"].(float64) != 5 || r["skipped"].(float64) != 1 {
+			t.Errorf("resources = %v", got["resources"])
+		}
+	})
+	if gotParams["inlineResources"] != true || gotParams["maxTotalBytes"].(float64) != 1000 || gotParams["stripScripts"] != true {
+		t.Errorf("params not forwarded: %v", gotParams)
+	}
+	if _, leaked := gotParams["path"]; leaked {
+		t.Error("path must stay local")
+	}
+	if b, _ := os.ReadFile(out); !strings.Contains(string(b), "hi") {
+		t.Errorf("file not written: %q", b)
+	}
+}
