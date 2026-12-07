@@ -4,6 +4,20 @@ All notable changes to this project are documented here. The latest release's
 notes are also surfaced to agents via `check_for_updates` / `self_update`
 (`whatsNew`) so they can invalidate stale assumptions after updating.
 
+## [1.20.0](https://github.com/ikari-software/turboweb-mcp/compare/v1.19.1...v1.20.0) (2026-12-07)
+
+
+### Features
+
+* **firefox:** submit a listed build to addons.mozilla.org ([#61](https://github.com/ikari-software/turboweb-mcp/issues/61)) ([c914d3e](https://github.com/ikari-software/turboweb-mcp/commit/c914d3ede61129c0f6934bb16f8efc60e9c49591))
+* **tools:** replace execute_js with dedicated read, fetch, wait, dialog and file tools ([#64](https://github.com/ikari-software/turboweb-mcp/issues/64)) ([9935a0e](https://github.com/ikari-software/turboweb-mcp/commit/9935a0ea58d4f862c6e073ee561f99ad860244f1))
+
+
+### Bug Fixes
+
+* **selectors:** stop recommending :contains() and refuse it with guidance ([88e38a5](https://github.com/ikari-software/turboweb-mcp/commit/88e38a566c5e56abb8b680dbed11a2f250adcea5))
+* **selectors:** stop recommending :contains() and refuse it with guidance ([ab85069](https://github.com/ikari-software/turboweb-mcp/commit/ab85069c0d0a6879bd9ce97b2bee931ee0d4e6af))
+
 ## [1.19.1](https://github.com/ikari-software/turboweb-mcp/compare/v1.19.0...v1.19.1) (2026-12-03)
 
 
