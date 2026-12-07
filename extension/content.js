@@ -2480,6 +2480,7 @@
     return { yaml: lines.join('\n'), viewport: vp, timedOut };
   }
 
+  // @code-exec-begin: removed from the AMO build (see build.js)
   // --- Execute arbitrary JS in page context ---
   // Note: This runs in content script isolated world. For page-context JS,
   // background.js uses chrome.scripting.executeScript with world:'MAIN'.
@@ -2527,6 +2528,7 @@
       }, 10000);
     });
   }
+  // @code-exec-end
 
   // --- Drag-and-drop file upload (non-CDP fallback) ----------------------
   // Synthesizes real Files and drops them on a drop zone, or assigns them to
@@ -4959,8 +4961,10 @@
       get_html: (p) => getHTML(p),
       capture_page: (p) => capturePage(p),
       get_page_structure: (p) => getPageStructure(p),
+      // @code-exec-begin: removed from the AMO build (see build.js)
       execute_js_isolated: (p) => executeJS(p),
       inject_script: (p) => injectScript(p),
+      // @code-exec-end
       drag_drop_file: (p) => dragDropFile(p),
       dom_mutations_mark: () => domMutationsMark(),
       dom_mutations_since: (p) => domMutationsSince(p),

@@ -1,7 +1,13 @@
 #!/usr/bin/env node
-// Build script: produces dist/chrome/ and dist/firefox/ from the single source extension.
+// Build script: produces dist/chrome/, dist/firefox/ and dist/firefox-amo/
+// from the single source extension.
 // Chrome: uses service_worker for background
 // Firefox: uses scripts array for background (event page)
+// firefox-amo: the Firefox build for the public addons.mozilla.org listing.
+//   Same code, but its own add-on ID and no update_url: AMO serves its updates
+//   and rejects listed add-ons that name their own update server. It is a
+//   separate add-on because AMO will not take one version number in both the
+//   listed and the unlisted channel of the same add-on.
 //
 // Pass --watch to rebuild on every change to a source file.
 
@@ -19,6 +25,36 @@ const SHARED = ['background.js', 'content.js', 'popup.html', 'popup.js', 'approv
 // consumes `icons/` via manifest.icons + manifest.action.default_icon.
 const SHARED_DIRS = ['icons'];
 const WATCHED = [...SHARED, 'manifest.json'];
+// Add-on IDs. The self-distributed build keeps the ID its users already have;
+// the AMO listing is a separate add-on.
+const GECKO_ID = 'turboweb-mcp@ikari.pl';
+const GECKO_ID_AMO = 'turboweb-mcp-amo@ikari.pl';
+
+// Removes every `// @code-exec-begin` … `// @code-exec-end` block (marker
+// lines included). Those blocks hold the code that runs strings sent by the
+// server (execute_js, adapt_script, inject_script, the CSP eval probe): AMO's
+// policy forbids running code that is not in the package, so the AMO build
+// leaves them out instead of merely switching them off. Throws on unpaired or
+// nested markers, so a typo cannot silently ship the code.
+function stripCodeExec(src, file = 'source') {
+  const out = [];
+  let open = 0;
+  src.split('\n').forEach((line, i) => {
+    if (line.includes('@code-exec-begin')) {
+      if (open) throw new Error(`${file}:${i + 1}: nested @code-exec-begin`);
+      open = i + 1;
+      return;
+    }
+    if (line.includes('@code-exec-end')) {
+      if (!open) throw new Error(`${file}:${i + 1}: @code-exec-end without a begin`);
+      open = 0;
+      return;
+    }
+    if (!open) out.push(line);
+  });
+  if (open) throw new Error(`${file}:${open}: @code-exec-begin is never closed`);
+  return out.join('\n');
+}
 
 function copyDir(src, dst) {
   if (!fs.existsSync(src)) return;
@@ -34,14 +70,21 @@ function copyDir(src, dst) {
 function build() {
   const manifest = JSON.parse(fs.readFileSync(path.join(SRC, 'manifest.json'), 'utf8'));
 
-  for (const target of ['chrome', 'firefox']) {
+  for (const target of ['chrome', 'firefox', 'firefox-amo']) {
     const out = path.join(DIST, target);
     fs.mkdirSync(out, { recursive: true });
 
     // Copy shared files
     for (const f of SHARED) {
       const src = path.join(SRC, f);
-      if (fs.existsSync(src)) {
+      if (!fs.existsSync(src)) continue;
+      if (target === 'firefox-amo' && f.endsWith('.js')) {
+        const stripped = stripCodeExec(fs.readFileSync(src, 'utf8'), f);
+        if (/\beval\s*\(|new Function\s*\(/.test(stripped)) {
+          throw new Error(`${f}: code evaluation left outside @code-exec blocks in the AMO build`);
+        }
+        fs.writeFileSync(path.join(out, f), stripped);
+      } else {
         fs.copyFileSync(src, path.join(out, f));
       }
     }
@@ -53,7 +96,7 @@ function build() {
     const m = JSON.parse(JSON.stringify(manifest));
     m.version = VERSION; // stamp from the repo-root VERSION file (single source)
 
-    if (target === 'firefox') {
+    if (target === 'firefox' || target === 'firefox-amo') {
       // Firefox MV3: uses scripts array, not service_worker
       m.background = { scripts: ['background.js'] };
       // Firefox has no chrome.debugger API — the cdp_* tools are Chrome-only
@@ -70,11 +113,27 @@ function build() {
       // changing it later requires re-signing under a new version.
       m.browser_specific_settings = {
         gecko: {
-          id: 'turboweb-mcp@ikari.pl',
+          id: GECKO_ID,
           strict_min_version: '128.0',
           update_url: 'https://github.com/ikari-software/turboweb-mcp/releases/latest/download/firefox-updates.json',
         },
       };
+      if (target === 'firefox-amo') {
+        m.browser_specific_settings.gecko.id = GECKO_ID_AMO;
+        delete m.browser_specific_settings.gecko.update_url;
+        // AMO requires new add-ons to declare what they collect, and shows it
+        // at install. Tool results carry page content and tab URLs to the
+        // local server, and from there to the AI client the user connected,
+        // which matches the Chrome Web Store disclosure. The self-distributed
+        // build leaves this out: adding required data permissions to an
+        // existing add-on would ask its users to consent again on update.
+        // data_collection_permissions needs Firefox 140 (the current ESR);
+        // the tab-group tools need 139 already.
+        m.browser_specific_settings.gecko.strict_min_version = '140.0';
+        m.browser_specific_settings.gecko.data_collection_permissions = {
+          required: ['browsingActivity', 'websiteContent'],
+        };
+      }
       // Display name in Firefox — same as Chrome's, kept consistent
       // since the extension is browser-agnostic.
       m.name = 'TurboWeb MCP by ikari';
@@ -116,7 +175,7 @@ function buildLogged() {
   try {
     build();
     const ms = Date.now() - t0;
-    console.log(`[${new Date().toLocaleTimeString('en-GB', { hour12: false })}] built dist/{chrome,firefox} in ${ms}ms`);
+    console.log(`[${new Date().toLocaleTimeString('en-GB', { hour12: false })}] built dist/{chrome,firefox,firefox-amo} in ${ms}ms`);
   } catch (e) {
     console.error(`[build] failed: ${e.message}`);
   }
@@ -146,8 +205,12 @@ function watch() {
   });
 }
 
-if (process.argv.includes('--watch')) {
-  watch();
-} else {
-  buildLogged();
+module.exports = { stripCodeExec };
+
+if (require.main === module) {
+  if (process.argv.includes('--watch')) {
+    watch();
+  } else {
+    buildLogged();
+  }
 }

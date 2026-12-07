@@ -97,6 +97,31 @@ Note: `update_url` is part of the *signed* manifest, so a one-time
 manual reinstall is required to migrate users from any pre-1.3.0 XPI
 (which has no `update_url`) onto the auto-update channel.
 
+### Firefox public listing (AMO)
+
+The self-distributed XPI above is signed in AMO's **unlisted** channel, so it
+does not appear on addons.mozilla.org. The public listing is a **separate
+add-on**, built into `extension/dist/firefox-amo/`:
+
+- its own ID, `turboweb-mcp-amo@ikari.pl`, and no `update_url`: AMO rejects
+  listed add-ons that name their own update server, and serves their updates
+  itself;
+- a separate add-on because AMO will not take one version number in both the
+  listed and the unlisted channel of the same add-on;
+- `data_collection_permissions` declared (browsing activity, website
+  content), which AMO requires of new add-ons, so it needs Firefox 140+.
+
+`make firefox-amo` submits it for review with the listing text, category,
+licence and reviewer notes in `extension/amo-metadata.json`, and returns
+without waiting. The `firefox-amo` workflow runs it after each release is
+public, or on its own:
+
+```bash
+gh workflow run firefox-amo.yml -f version=1.20.0
+```
+
+Users of the self-distributed build stay on it and keep updating from GitHub.
+
 ### Releasing
 
 Releases are automated with

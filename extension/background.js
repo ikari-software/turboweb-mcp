@@ -7,6 +7,13 @@ let reconnectDelay = 500;
 
 // --- Constants ---
 const MAX_ACTIVITY_LOG = 100;
+// Whether this build can run code strings (execute_js, adapt_script). The
+// AMO build has the marked block removed (see build.js), so it stays false
+// there; the hello reports it to the server as caps.
+let CODE_EXEC = false;
+// @code-exec-begin: removed from the AMO build (see build.js)
+CODE_EXEC = true;
+// @code-exec-end
 const SCREENSHOT_FOCUS_DELAY_MS = 150;
 const CONTENT_SCRIPT_INIT_DELAY_MS = 50;
 const NATIVE_HEALTH_TIMEOUT_MS = 200;
@@ -307,7 +314,11 @@ function connect() {
     let installType = '';
     try { installType = (await chrome.management?.getSelf?.())?.installType || ''; } catch (_) {}
     const version = chrome.runtime.getManifest?.()?.version || '';
-    try { ws.send(JSON.stringify({ type: 'hello', ua: _helloUA, instance, version, installType })); } catch (_) {}
+    // caps: what this build can do that others may not. The AMO build has
+    // no code-execution paths, so the server hides or refuses execute_js and
+    // adapt_script for it (see CODE_EXEC).
+    const caps = CODE_EXEC ? ['eval'] : [];
+    try { ws.send(JSON.stringify({ type: 'hello', ua: _helloUA, instance, version, installType, caps })); } catch (_) {}
     resendDialogsToDaemon();
   };
 
@@ -1999,6 +2010,7 @@ async function screenshot(tabId, maxWidth = 1280, quality = 70) {
   return { base64: result.data, width: result.width, height: result.height, mimeType: 'image/jpeg', url: tab.url || '' };
 }
 
+// @code-exec-begin: removed from the AMO build (see build.js)
 // --- Execute JS in page's MAIN world ---
 // Auto-wraps in a function so bare `return` statements work.
 // Falls back to CDP Runtime.evaluate when the page's CSP blocks eval().
@@ -2089,6 +2101,7 @@ async function adaptScript(tabId, code, persist = false) {
   });
   return results[0]?.result || { error: 'No result' };
 }
+// @code-exec-end
 
 // The shared element-targeting fields (turboweb-ai5.1) that click,
 // fill_input and query_elements forward to the content script's resolver.
@@ -2712,6 +2725,7 @@ async function dispatchAction(action, params) {
       return { ok: true };
     }
 
+    // @code-exec-begin: removed from the AMO build (see build.js)
     case 'execute_js': {
       return await executeJsMain(params.tabId, params.code);
     }
@@ -2719,6 +2733,7 @@ async function dispatchAction(action, params) {
     case 'adapt_script': {
       return await adaptScript(params.tabId, params.code, params.persist);
     }
+    // @code-exec-end
 
     case 'turbo_snapshot': {
       // Parallel: screenshot + interactive map
@@ -2794,6 +2809,7 @@ async function dispatchAction(action, params) {
       // strict script-src without 'unsafe-eval' makes execute_js silently
       // fail, so detecting it up front lets an agent route around it.
       let cspAllowsEval = false;
+      // @code-exec-begin: removed from the AMO build (see build.js)
       try {
         const res = await chrome.scripting.executeScript({
           target: { tabId: tid },
@@ -2802,6 +2818,7 @@ async function dispatchAction(action, params) {
         });
         cspAllowsEval = res[0]?.result === true;
       } catch { cspAllowsEval = false; }
+      // @code-exec-end
       return {
         cdp_available: typeof chrome !== 'undefined' && !!chrome.debugger,
         csp_allows_eval: cspAllowsEval,
@@ -2893,8 +2910,10 @@ async function dispatchAction(action, params) {
     case 'handle_dialogs':
       return await handleDialogs(params);
 
+    // @code-exec-begin: removed from the AMO build (see build.js)
     case 'inject_script':
       return await toContent(params.tabId, 'inject_script', { code: params.code });
+    // @code-exec-end
 
     case 'read_form':
       return await toContent(params.tabId, 'read_form', {
