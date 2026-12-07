@@ -937,11 +937,17 @@ func send(action string, params map[string]any, timeoutMs ...int) (json.RawMessa
 		timeout = timeoutMs[0]
 	}
 
-	if useRelay {
-		return sendViaRelay(action, params, timeout)
+	// A Firefox tab frozen by a prompt the BiDi channel saw (bidi_dialogs.go)
+	// would only time out: say why instead, before and during the call.
+	if err := bidiDialogBlocked(action, params); err != nil {
+		return nil, err
 	}
-
-	return sendDirect(action, params, timeout)
+	return withBiDiPromptWatch(action, params, func() (json.RawMessage, error) {
+		if useRelay {
+			return sendViaRelay(action, params, timeout)
+		}
+		return sendDirect(action, params, timeout)
+	})
 }
 
 // sendDirect routes a command directly to browsers (daemon mode or in-process fallback).

@@ -77,6 +77,14 @@ func bidiReload(ctx context.Context, contextID string, ignoreCache bool) error {
 	if ignoreCache {
 		params["ignoreCache"] = true
 	}
+	// The page's own beforeunload is this reload's to accept (bidi_dialogs.go).
+	contextMapMu.RLock()
+	tab, mapped := contextToTab[contextID]
+	contextMapMu.RUnlock()
+	if mapped {
+		bidiNavBegin(tab)
+		defer bidiNavEnd(tab)
+	}
 	_, err = c.Send(ctx, "browsingContext.reload", params)
 	return err
 }

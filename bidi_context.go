@@ -56,11 +56,22 @@ func resolveContext(tabId any) (string, error) {
 	}
 
 	if id > 0 {
-		if ctx, ok := tryLookup(); ok {
-			return ctx, nil
+		ctx, ok := tryLookup()
+		if !ok {
+			_ = syncTabContextFromExtension()
+			ctx, ok = tryLookup()
 		}
-		_ = syncTabContextFromExtension()
-		if ctx, ok := tryLookup(); ok {
+		if ok {
+			// A tab frozen by an open prompt would only make the command
+			// hang or fail obscurely: name the dialog instead.
+			if bidiDialogsActive() {
+				dialogMu.Lock()
+				p := bidiPrompts[ctx]
+				dialogMu.Unlock()
+				if p != nil {
+					return "", bidiBlockedError(tabRefText(tabId), ctx, p)
+				}
+			}
 			return ctx, nil
 		}
 		return "", fmt.Errorf("no BiDi context for tab %d (try list_tabs to refresh tab↔context mapping)", id)
