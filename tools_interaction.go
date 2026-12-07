@@ -18,7 +18,9 @@ func registerInteractionTools(s *server.MCPServer) {
 					"stable across scrolls and reflows. Use x,y only when a selector "+
 					"isn't available (canvas, dynamic overlay, etc.).\n\n"+
 					"CSS selector tips:\n"+
-					"  • button text:   button:has(> span:contains(\"Submit\")) or button[aria-label=\"…\"]\n"+
+					"  • by visible text: call find_text first; each match returns a CSS selector to pass here. "+
+					"There is no :contains() in CSS — it is jQuery syntax and the browser rejects it.\n"+
+					"  • by label:      button[aria-label=\"Submit\"]\n"+
 					"  • input by name: input[name=\"fieldname\"] — brackets in quoted values are valid CSS\n"+
 					"  • input by placeholder: input[placeholder=\"Email address\"]\n"+
 					"  • nth of type:   li:nth-of-type(3)\n\n"+

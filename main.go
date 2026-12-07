@@ -173,6 +173,13 @@ func addTool(s *server.MCPServer, tool mcp.Tool, handler server.ToolHandlerFunc)
 		}
 		handler = requireTabID(tool.Name, handler)
 	}
+	// Catch jQuery/Playwright text pseudo-classes in selectors before the
+	// browser rejects them with a bare SyntaxError.
+	_, hasSel := tool.InputSchema.Properties["selector"]
+	_, hasFrame := tool.InputSchema.Properties["frame"]
+	if hasSel || hasFrame {
+		handler = rejectTextPseudo(handler)
+	}
 	handler = withErrorHints(handler)
 	handler = requireIntroduction(tool.Name, handler)
 	s.AddTool(tool, handler)
