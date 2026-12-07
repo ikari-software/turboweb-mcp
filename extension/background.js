@@ -783,8 +783,28 @@ async function resolveTab(tabId) {
 }
 
 // Pages no extension may script: the browser's own UI, other extensions, the
-// add-on stores and view-source.
-const UNSCRIPTABLE_URL = /^(about:(?!blank|srcdoc)|chrome:|chrome-extension:|moz-extension:|edge:|brave:|zen:|resource:|view-source:|devtools:)|^https:\/\/(addons\.mozilla\.org|chromewebstore\.google\.com|chrome\.google\.com\/webstore)/i;
+// add-on stores and view-source. Each store is closed only in its own
+// browser: Firefox and Zen let extensions drive the Chrome Web Store, so its
+// URLs are unscriptable only on Chromium (UNSCRIPTABLE_CHROME_URL).
+const UNSCRIPTABLE_URL = /^(about:(?!blank|srcdoc)|chrome:|chrome-extension:|moz-extension:|edge:|brave:|zen:|resource:|view-source:|devtools:)|^https:\/\/addons\.mozilla\.org/i;
+const UNSCRIPTABLE_CHROME_URL = /^https:\/\/(chromewebstore\.google\.com|chrome\.google\.com\/webstore)/i;
+
+// isGeckoBrowser tells Firefox and its forks (Zen) from Chromium. Only the
+// Firefox family offers runtime.getBrowserInfo; Zen's UA is stock Firefox.
+function isGeckoBrowser() {
+  const rt = (typeof browser !== 'undefined' && browser.runtime) || chrome.runtime;
+  if (typeof rt?.getBrowserInfo === 'function') return true;
+  return typeof navigator !== 'undefined' && /\bFirefox\//.test(navigator.userAgent || '');
+}
+
+function isUnscriptableUrl(url) {
+  return UNSCRIPTABLE_URL.test(url) || (!isGeckoBrowser() && UNSCRIPTABLE_CHROME_URL.test(url));
+}
+
+// Errors whose cause is the browser or the connection, not the tab: no tab
+// state explains them, and the server (errhints.go) adds the advice that
+// does, so a tab hint here would only mislead and block it.
+const NOT_ABOUT_THE_PAGE = /chrome\.debugger is not available|bidi not connected|bidi connection closed|bidi dial failed/i;
 
 // The errors a browser raises when a command cannot reach the page. They say
 // nothing about why ("An unexpected error occurred" is all Firefox gives for
@@ -802,7 +822,7 @@ const REFUSES_SCRIPTS = /missing host permission|cannot access|cannot be scripte
 // follows from the message alone is added by the server (errhints.go).
 async function explainError(e, params, action) {
   const message = String(e?.message || e);
-  if (/What to do:/.test(message)) return message;
+  if (/What to do:/.test(message) || NOT_ABOUT_THE_PAGE.test(message)) return message;
   const tabId = params?.tabId;
   if (!tabId) return message;
   const hint = (text) => `${message}. What to do: ${text}`;
@@ -821,7 +841,7 @@ async function explainError(e, params, action) {
     return hint('this tab is unloaded (the browser discarded it, or has not loaded it since startup), so there is no page to act on. ' +
       'Call wake_tab with this tabId, then retry the same call. wake_tab does not bring the tab forward unless you pass bringToFront:true.');
   }
-  if (UNSCRIPTABLE_URL.test(tab.url || '')) {
+  if (isUnscriptableUrl(tab.url || '')) {
     return hint(`this tab shows ${tab.url}, a browser-internal page that no extension can read or drive. ` +
       'Use navigate to send the tab to a normal web page, or open_tab with the URL you need.');
   }
