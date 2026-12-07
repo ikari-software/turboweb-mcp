@@ -314,18 +314,87 @@
     return { navigated: true, frame, url, method: 'src' };
   }
 
-  // --- Extract visible text with positions (DOM-based OCR) ---
-  // Now supports: selector scope, region filter {rx,ry,rw,rh}, and max results
-  function extractText({ selector, region, max = 500, frame } = {}) {
-    const { root: fdoc, off, framePath } = frameCtx(frame);
+  // --- Text helpers shared by extract_text / find_text ---
+  // Elements whose text is never page copy (code, styles, inert templates).
+  const NON_TEXT_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE']);
+
+  function isStyleHidden(el) {
+    const st = gcs(el);
+    return st.display === 'none' || st.visibility === 'hidden';
+  }
+
+  // The plain text of a subtree. Visible text comes from innerText, which
+  // keeps the rendered line breaks. includeHidden walks every text node
+  // instead (collapsed tabs, closed accordions), one line per text node,
+  // since textContent would run block boundaries together.
+  function scopeText(root, includeHidden) {
+    if (!includeHidden) return root.innerText ?? root.textContent ?? '';
+    const doc = root.ownerDocument || document;
+    const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        const el = node.parentElement;
+        if (!el || NON_TEXT_TAGS.has(el.tagName)) return NodeFilter.FILTER_REJECT;
+        return node.textContent.trim() ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
+      },
+    });
+    const lines = [];
+    while (walker.nextNode()) lines.push(walker.currentNode.textContent.replace(/\s+/g, ' ').trim());
+    return lines.join('\n');
+  }
+
+  // Tidy innerText for an agent: unify line endings, drop trailing spaces,
+  // and squeeze runs of blank lines to one. Cheaper tokens, same content.
+  function normalizeText(t) {
+    return String(t).replace(/\r\n?/g, '\n').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+  }
+
+  // A global RegExp for the query: the query itself when regex=true,
+  // otherwise the query escaped as a literal. Built from data, never run as code.
+  function textMatcher(query, { regex = false, caseSensitive = false } = {}) {
+    const flags = caseSensitive ? 'g' : 'gi';
+    if (!regex) return new RegExp(String(query).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), flags);
+    try { return new RegExp(query, flags); }
+    catch (e) { throw new Error('Invalid regex ' + JSON.stringify(query) + ': ' + e.message); }
+  }
+
+  function scopeRoot(fdoc, selector) {
     const root = selector ? fdoc.querySelector(selector) : fdoc.body;
     if (!root) throw new Error('Element not found: ' + selector);
+    return root;
+  }
+
+  // --- Extract visible text with positions (DOM-based OCR) ---
+  // Blocks mode (default): positioned text blocks, with selector scope, region
+  // filter {rx,ry,rw,rh}, max and offset paging. format:"text" instead returns
+  // the scope's text as one string (line breaks kept), paged by offset/maxChars.
+  function extractText({ selector, region, max = 500, frame, format = 'blocks',
+    includeHidden = false, maxChars = 20000, offset = 0 } = {}) {
+    const { root: fdoc, off, framePath } = frameCtx(frame);
+    const root = scopeRoot(fdoc, selector);
+    const start = Math.max(0, Math.floor(Number(offset) || 0));
+
+    if (format === 'text') {
+      if (region) throw new Error('region is not supported with format "text"; use a selector to scope instead');
+      const full = normalizeText(scopeText(root, includeHidden));
+      const limit = Math.max(1, Math.min(Math.floor(Number(maxChars) || 20000), 500000));
+      const text = full.substring(start, start + limit);
+      const end = start + text.length;
+      const res = {
+        frame: framePath || undefined, format: 'text',
+        totalLength: full.length, offset: start, length: text.length,
+        truncated: end < full.length, text,
+      };
+      if (end < full.length) res.nextOffset = end;
+      return res;
+    }
+    if (format !== 'blocks') throw new Error('format must be "blocks" or "text"');
 
     const walker = fdoc.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
       acceptNode(node) {
         if (!node.textContent.trim()) return NodeFilter.FILTER_REJECT;
         const el = node.parentElement;
-        if (!el) return NodeFilter.FILTER_REJECT;
+        if (!el || NON_TEXT_TAGS.has(el.tagName)) return NodeFilter.FILTER_REJECT;
+        if (includeHidden) return NodeFilter.FILTER_ACCEPT;
         const st = gcs(el);
         if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return NodeFilter.FILTER_REJECT;
         return NodeFilter.FILTER_ACCEPT;
@@ -340,10 +409,11 @@
     }
 
     const out = [];
+    let seen = 0, truncated = false;
     for (const [el, texts] of blocks) {
-      if (out.length >= max) break;
       const r = el.getBoundingClientRect();
-      if (r.width < 1 || r.height < 1) continue;
+      const zero = r.width < 1 || r.height < 1;
+      if (zero && !includeHidden) continue;
       // Region filter: skip if outside specified rectangle
       if (region) {
         const { rx, ry, rw, rh } = region;
@@ -351,29 +421,70 @@
       }
       const text = texts.join(' ').trim();
       if (!text) continue;
-      out.push({
+      if (seen++ < start) continue;
+      if (out.length >= max) { truncated = true; break; }
+      const block = {
         text: text.substring(0, 500),
         x: Math.round(r.x + off.x), y: Math.round(r.y + off.y),
         w: Math.round(r.width), h: Math.round(r.height),
         tag: el.tagName.toLowerCase(),
-      });
+      };
+      if (includeHidden && (zero || isStyleHidden(el))) block.hidden = true;
+      out.push(block);
     }
-    return { viewport: viewport(), frame: framePath || undefined, count: out.length, blocks: out };
+    const res = { viewport: viewport(), frame: framePath || undefined, count: out.length, blocks: out };
+    if (start) res.offset = start;
+    if (truncated) { res.truncated = true; res.nextOffset = start + out.length; }
+    return res;
   }
 
   // --- Find elements by visible text (like Cmd+F but structured) ---
-  function findText({ query, max = 20, caseSensitive = false, frame }) {
+  // Element mode (default): each element whose own text matches, with its
+  // position and a selector. With context (chars) or contextLines, matches
+  // are searched in the scope's whole text instead, and each hit comes back
+  // with the surrounding text, so a match can span elements.
+  function findText({ query, max = 20, caseSensitive = false, frame, regex = false, selector,
+    includeHidden = false, context = 0, contextLines = 0 }) {
     if (!query) throw new Error('query is required');
     const { root: fdoc, off, framePath } = frameCtx(frame);
-    const q = caseSensitive ? query : query.toLowerCase();
-    const walker = fdoc.createTreeWalker(fdoc.body, NodeFilter.SHOW_TEXT, {
+    const root = scopeRoot(fdoc, selector);
+    const re = textMatcher(query, { regex, caseSensitive });
+    const tester = new RegExp(re.source, re.flags.replace('g', ''));
+    const ctxChars = Math.max(0, Math.min(Math.floor(Number(context) || 0), 5000));
+    const ctxLines = Math.max(0, Math.min(Math.floor(Number(contextLines) || 0), 50));
+
+    if (ctxChars || ctxLines) {
+      const text = normalizeText(scopeText(root, includeHidden));
+      const hits = [];
+      if (ctxLines) {
+        const lines = text.split('\n');
+        for (let i = 0; i < lines.length && hits.length < max; i++) {
+          const m = lines[i].match(tester);
+          if (!m) continue;
+          hits.push({
+            line: i + 1, match: m[0],
+            context: lines.slice(Math.max(0, i - ctxLines), i + ctxLines + 1).join('\n'),
+          });
+        }
+      } else {
+        let m;
+        re.lastIndex = 0;
+        while (hits.length < max && (m = re.exec(text))) {
+          if (m[0] === '') { re.lastIndex++; continue; }
+          const from = Math.max(0, m.index - ctxChars);
+          const to = Math.min(text.length, m.index + m[0].length + ctxChars);
+          hits.push({ index: m.index, match: m[0], context: text.substring(from, to) });
+        }
+      }
+      return { query, frame: framePath || undefined, mode: 'context', textLength: text.length, found: hits.length, hits };
+    }
+
+    const walker = fdoc.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
       acceptNode(node) {
-        const t = caseSensitive ? node.textContent : node.textContent.toLowerCase();
-        if (!t.includes(q)) return NodeFilter.FILTER_REJECT;
+        if (!tester.test(node.textContent)) return NodeFilter.FILTER_REJECT;
         const el = node.parentElement;
-        if (!el) return NodeFilter.FILTER_REJECT;
-        const st = gcs(el);
-        if (st.display === 'none' || st.visibility === 'hidden') return NodeFilter.FILTER_REJECT;
+        if (!el || NON_TEXT_TAGS.has(el.tagName)) return NodeFilter.FILTER_REJECT;
+        if (!includeHidden && isStyleHidden(el)) return NodeFilter.FILTER_REJECT;
         return NodeFilter.FILTER_ACCEPT;
       }
     });
@@ -386,13 +497,18 @@
       if (seen.has(el)) continue;
       seen.add(el);
       const r = el.getBoundingClientRect();
-      out.push({
-        text: el.innerText.substring(0, 300),
+      const hidden = includeHidden && (r.width < 1 || r.height < 1 || isStyleHidden(el));
+      const own = hidden ? el.textContent : (el.innerText ?? el.textContent);
+      const item = {
+        text: String(own || '').substring(0, 300),
         x: Math.round(r.x + off.x), y: Math.round(r.y + off.y),
         w: Math.round(r.width), h: Math.round(r.height),
         tag: el.tagName.toLowerCase(),
         selector: sel(el),
-      });
+      };
+      if (regex) { const m = walker.currentNode.textContent.match(tester); if (m) item.match = m[0]; }
+      if (hidden) item.hidden = true;
+      out.push(item);
     }
     return { query, frame: framePath || undefined, found: out.length, results: out };
   }
@@ -581,7 +697,7 @@
     if (aria) return aria.trim().substring(0, 120);
     const lblId = el.getAttribute('aria-labelledby');
     if (lblId) {
-      const lbl = document.getElementById(lblId);
+      const lbl = (el.ownerDocument || document).getElementById(lblId);
       if (lbl) return lbl.textContent.trim().substring(0, 120);
     }
     return null;
@@ -614,9 +730,25 @@
   }
 
   // --- CSS selector query with positions ---
-  function queryElements({ selector, limit = 50, frame }) {
+  function queryElements(params) {
+    const { selector, limit = 50, frame } = params;
     const { root: fdoc, off, framePath } = frameCtx(frame);
-    const els = fdoc.querySelectorAll(selector);
+    let els;
+    if (hasTargeting(params) || params.visibleOnly) {
+      // Shared targeting. visibleOnly defaults to false here: query_elements
+      // has always listed hidden matches too, and callers rely on that count.
+      if (!selector && !params.text && !params.textRegex && !params.within) {
+        throw new Error('Provide selector, text, textRegex or within');
+      }
+      els = findTargets(params, fdoc, { visibleOnly: params.visibleOnly === true }).matches;
+      if (params.nth !== undefined && params.nth !== null) {
+        const n = Number(params.nth);
+        els = Number.isInteger(n) && n >= 0 && n < els.length ? [els[n]] : [];
+      }
+    } else {
+      if (!selector) throw new Error('Provide selector, text, textRegex or within');
+      els = fdoc.querySelectorAll(selector);
+    }
     const out = [];
     let i = 0;
     for (const el of els) {
@@ -715,13 +847,382 @@
     };
   }
 
+  // --- read_form: full form state for an agent (bd turboweb-ai5.3) ---
+  // Like inspectForm, but meant to be read directly: checked/selected state,
+  // option and radio/checkbox-group labels, validation state, and optionally
+  // the name=value pairs exactly as the form would submit them. Pure DOM
+  // reads; password values are never returned.
+  const FORM_ERROR_SELECTORS = [
+    '[role="alert"]', '.error', '.errors', '.error-message', '.errorMessage', '.form-error',
+    '.invalid-feedback', '.field-validation-error', '.validation-error', '.validation-message',
+    '.help-block.error', '.text-danger', '.mat-error', 'mat-error', '.ng-invalid.ng-touched',
+  ].join(',');
+  const NON_VALUE_INPUT_TYPES = new Set(['submit', 'button', 'reset', 'image']);
+
+  function elVisible(el) {
+    const r = el.getBoundingClientRect();
+    if (r.width < 1 || r.height < 1) return false;
+    return !isStyleHidden(el);
+  }
+
+  // Custom-styled radios/checkboxes hide the native input behind a label;
+  // count them visible when their label is.
+  function fieldVisible(el) {
+    if (elVisible(el)) return true;
+    if ((el.type === 'checkbox' || el.type === 'radio') && el.labels) {
+      for (const l of el.labels) if (elVisible(l)) return true;
+    }
+    return false;
+  }
+
+  function fieldInvalid(el) {
+    if (el.getAttribute('aria-invalid') === 'true') return true;
+    const cl = el.classList;
+    if (cl && (cl.contains('is-invalid') || cl.contains('input-validation-error')
+      || (cl.contains('ng-invalid') && (cl.contains('ng-touched') || cl.contains('ng-dirty'))))) return true;
+    return !!(el.validity && !el.validity.valid);
+  }
+
+  function resolveFormContainer(doc, selector) {
+    if (selector) {
+      const el = doc.querySelector(selector);
+      if (!el) throw new Error('Form not found: ' + selector);
+      return { form: el.tagName === 'FORM' ? el : null, container: el };
+    }
+    let best = null, bestCount = -1;
+    for (const f of doc.querySelectorAll('form')) {
+      const n = f.querySelectorAll('input,select,textarea,[contenteditable]').length;
+      if (n > bestCount) { best = f; bestCount = n; }
+    }
+    return { form: best, container: best || doc.body };
+  }
+
+  // Name/value pairs as the browser (or jQuery's .serialize()) would submit:
+  // named, enabled, checked when checkable, every selected option of a select.
+  // File inputs and buttons are left out.
+  function serializeControls(els) {
+    const pairs = [];
+    for (const el of els) {
+      const name = el.getAttribute('name');
+      if (!name || el.matches(':disabled')) continue;
+      const type = el.tagName === 'INPUT' ? (el.type || 'text') : el.tagName.toLowerCase();
+      if (NON_VALUE_INPUT_TYPES.has(type) || type === 'file') continue;
+      if ((type === 'checkbox' || type === 'radio') && !el.checked) continue;
+      if (type === 'password') { pairs.push([name, el.value ? '[redacted]' : '']); continue; }
+      if (el.tagName === 'SELECT') {
+        for (const o of el.options) if (o.selected && !o.disabled) pairs.push([name, o.value]);
+        continue;
+      }
+      pairs.push([name, el.value]);
+    }
+    return pairs;
+  }
+
+  function readForm({ selector, visibleOnly = false, includeHidden = false, serialize = false,
+    includeOptions = true, errors = true, frame } = {}) {
+    const { root: doc, framePath } = frameCtx(frame);
+    const { form, container } = resolveFormContainer(doc, selector);
+
+    // form.elements also picks up controls outside the <form> tag that join
+    // it through a form="id" attribute.
+    const controls = form
+      ? [...form.elements].filter((e) => e.tagName === 'INPUT' || e.tagName === 'SELECT' || e.tagName === 'TEXTAREA')
+      : [...container.querySelectorAll('input,select,textarea')];
+    const editables = [...container.querySelectorAll('[contenteditable=""],[contenteditable="true"]')];
+
+    const fields = [];
+    let skippedInvisible = 0;
+    for (const el of [...controls, ...editables]) {
+      const isCE = !(el.tagName === 'INPUT' || el.tagName === 'SELECT' || el.tagName === 'TEXTAREA');
+      const type = isCE ? 'contenteditable' : (el.tagName === 'INPUT' ? (el.type || 'text') : el.tagName.toLowerCase());
+      if (NON_VALUE_INPUT_TYPES.has(type)) continue;
+      if (type === 'hidden' && !includeHidden) continue;
+      const visible = type !== 'hidden' && fieldVisible(el);
+      if (visibleOnly && !visible) { skippedInvisible++; continue; }
+
+      const f = { tag: el.tagName.toLowerCase(), type };
+      const name = el.getAttribute('name');
+      if (name) f.name = name;
+      if (el.id) f.id = el.id;
+      const label = labelFor(el);
+      if (label) f.label = label;
+      if (type === 'password') {
+        f.value = '';
+        if (el.value) f.valueRedacted = true;
+      } else if (type === 'file') {
+        f.value = [...(el.files || [])].map((x) => x.name).join(', ');
+      } else {
+        f.value = isCE ? (el.textContent || '') : (el.value ?? '');
+      }
+      if (type === 'checkbox' || type === 'radio') f.checked = !!el.checked;
+      if (el.tagName === 'SELECT') {
+        if (el.multiple) f.multiple = true;
+        const sel0 = [...el.options].filter((o) => o.selected);
+        f.selectedText = sel0.map((o) => o.text.trim()).join(', ');
+        if (includeOptions) {
+          f.options = [...el.options].slice(0, 200).map((o) => {
+            const opt = { value: o.value, text: o.text.trim() };
+            if (o.selected) opt.selected = true;
+            if (o.disabled) opt.disabled = true;
+            return opt;
+          });
+          if (el.options.length > 200) f.optionsTruncated = el.options.length;
+        }
+      }
+      const ph = el.getAttribute('placeholder');
+      if (ph) f.placeholder = ph;
+      if (el.required) f.required = true;
+      if (isCE ? false : el.matches(':disabled')) f.disabled = true;
+      if (el.readOnly) f.readonly = true;
+      f.visible = visible;
+      if (errors && !isCE && fieldInvalid(el)) {
+        f.invalid = true;
+        if (el.validationMessage) f.validationMessage = el.validationMessage;
+      }
+      f.selector = sel(el);
+      fields.push(f);
+    }
+
+    const out = {
+      frame: framePath || undefined,
+      form: {
+        action: form ? (form.getAttribute('action') || '') : '',
+        actionUrl: form ? form.action : undefined,
+        method: form ? (form.getAttribute('method') || 'get').toLowerCase() : '',
+        id: form && form.id ? form.id : undefined,
+        name: form ? (form.getAttribute('name') || undefined) : undefined,
+        selector: form ? sel(form) : (selector ? sel(container) : ''),
+        location: location.href,
+      },
+      count: fields.length,
+      fields,
+    };
+    if (skippedInvisible) out.skippedInvisible = skippedInvisible;
+
+    // Radio and checkbox groups, keyed by name, with each choice's label text:
+    // the "which chip/option is picked" question in one place.
+    if (includeOptions) {
+      const groups = new Map();
+      for (const el of controls) {
+        if (el.tagName !== 'INPUT' || (el.type !== 'radio' && el.type !== 'checkbox')) continue;
+        const name = el.getAttribute('name');
+        if (!name) continue;
+        if (visibleOnly && !fieldVisible(el)) continue;
+        if (!groups.has(name)) {
+          const fs = el.closest('fieldset');
+          const legend = fs && fs.querySelector('legend');
+          const rg = el.closest('[role="radiogroup"],[role="group"]');
+          groups.set(name, {
+            name, type: el.type,
+            label: (legend && legend.textContent.trim().substring(0, 120))
+              || (rg && labelFor(rg)) || undefined,
+            options: [],
+          });
+        }
+        const opt = { value: el.value, label: labelFor(el) || undefined, checked: !!el.checked };
+        if (el.matches(':disabled')) opt.disabled = true;
+        groups.get(name).options.push(opt);
+      }
+      const list = [];
+      for (const g of groups.values()) {
+        if (g.type === 'checkbox' && g.options.length < 2) continue; // a lone checkbox is just a field
+        const picked = g.options.filter((o) => o.checked).map((o) => o.value);
+        g.value = g.type === 'radio' ? (picked[0] ?? null) : picked;
+        list.push(g);
+      }
+      if (list.length) out.groups = list;
+    }
+
+    if (serialize) {
+      const pairs = serializeControls(controls);
+      out.pairs = pairs;
+      out.serialized = new URLSearchParams(pairs).toString();
+    }
+
+    if (errors) {
+      // Visible error text: inside the form, plus page-level alerts (toasts
+      // often render outside it). Nested matches count once.
+      const found = new Set();
+      const consider = (el) => {
+        if (found.has(el) || el.matches('input,select,textarea')) return;
+        if (!elVisible(el)) return;
+        if (!(el.innerText ?? el.textContent ?? '').trim()) return;
+        found.add(el);
+      };
+      container.querySelectorAll(FORM_ERROR_SELECTORS).forEach(consider);
+      doc.querySelectorAll('[role="alert"],[aria-live="assertive"]').forEach(consider);
+      const list = [];
+      for (const el of found) {
+        let p = el.parentElement, nested = false;
+        while (p) { if (found.has(p)) { nested = true; break; } p = p.parentElement; }
+        if (nested) continue;
+        list.push({
+          text: (el.innerText ?? el.textContent).trim().replace(/\s+/g, ' ').substring(0, 300),
+          selector: sel(el),
+        });
+        if (list.length >= 30) break;
+      }
+      out.errors = list;
+    }
+    return out;
+  }
+
+  // --- extract_table: rows mapped to header names (bd turboweb-ai5.7) ---
+  // Works on native <table>s and ARIA tables/grids. Rows come back as
+  // {header: cellText} objects, optionally filtered by row text and trimmed
+  // to chosen columns. Cells are placed by colspan; rowspan is not expanded.
+  const ARIA_TABLE = '[role="table"],[role="grid"],[role="treegrid"]';
+  const ARIA_CELL = '[role="cell"],[role="gridcell"],[role="columnheader"],[role="rowheader"]';
+
+  function cellText(el) {
+    return String(el.innerText ?? el.textContent ?? '').replace(/\s+/g, ' ').trim().substring(0, 500);
+  }
+
+  function tableModel(t) {
+    const native = t.tagName === 'TABLE';
+    let rows;
+    if (native) rows = [...t.rows];
+    else rows = [...t.querySelectorAll('[role="row"]')].filter((r) => r.closest(ARIA_TABLE) === t);
+    const cellsOf = native
+      ? (r) => [...r.cells]
+      : (r) => [...r.querySelectorAll(ARIA_CELL)].filter((c) => c.closest('[role="row"]') === r);
+    const isHeaderCell = (c) => c.tagName === 'TH' || c.getAttribute('role') === 'columnheader';
+
+    // Header row: the last <thead> row, else the first row made only of
+    // header cells, else none (columns get positional names).
+    let headerRow = null;
+    const headRows = new Set();
+    if (native && t.tHead && t.tHead.rows.length) {
+      for (const r of t.tHead.rows) headRows.add(r);
+      headerRow = t.tHead.rows[t.tHead.rows.length - 1];
+    } else {
+      for (const r of rows) {
+        const cs = cellsOf(r);
+        if (!cs.length) continue;
+        if (cs.every(isHeaderCell)) { headerRow = r; headRows.add(r); }
+        break;
+      }
+    }
+
+    const span = (c) => Math.max(1, Math.min(parseInt(c.getAttribute('colspan') || '1', 10) || 1, 100));
+    const names = [];
+    if (headerRow) {
+      for (const c of cellsOf(headerRow)) {
+        const txt = cellText(c);
+        for (let i = 0; i < span(c); i++) names.push(txt);
+      }
+    }
+    const dataRows = rows.filter((r) => !headRows.has(r) && cellsOf(r).length);
+    let width = names.length;
+    for (const r of dataRows) width = Math.max(width, cellsOf(r).reduce((n, c) => n + span(c), 0));
+    // Unique, non-empty header names: blanks become colN, repeats get " (2)".
+    const used = new Map();
+    const headers = [];
+    for (let i = 0; i < width; i++) {
+      let h = names[i] || ('col' + (i + 1));
+      const n = (used.get(h) || 0) + 1;
+      used.set(h, n);
+      if (n > 1) h = h + ' (' + n + ')';
+      headers.push(h);
+    }
+    return { headers, dataRows, cellsOf, span, native };
+  }
+
+  function extractTable({ selector, hasHeader, rowText, rowRegex, columns, includeLinks = false,
+    caseSensitive = false, limit = 100, offset = 0, frame } = {}) {
+    const { root: doc, framePath } = frameCtx(frame);
+    const isTable = (el) => el.tagName === 'TABLE' || el.matches(ARIA_TABLE);
+    let scope = doc;
+    let table = null;
+    if (selector) {
+      const el = doc.querySelector(selector);
+      if (!el) throw new Error('Element not found: ' + selector);
+      if (isTable(el)) table = el; else scope = el;
+    }
+    const candidates = table ? [table] : [...scope.querySelectorAll('table,' + ARIA_TABLE)];
+    if (!candidates.length) throw new Error('No table found' + (selector ? ' in ' + selector : ' on the page'));
+
+    let model;
+    if (hasHeader) {
+      const want = String(hasHeader).toLowerCase();
+      for (const t of candidates) {
+        const m = tableModel(t);
+        if (m.headers.some((h) => h.toLowerCase().includes(want))) { table = t; model = m; break; }
+      }
+      if (!table) throw new Error('No table has a header containing ' + JSON.stringify(hasHeader) + ' (' + candidates.length + ' table(s) checked)');
+    } else if (!table) {
+      // The table with the most data rows: layout tables are usually small.
+      let best = -1;
+      for (const t of candidates) {
+        const m = tableModel(t);
+        if (m.dataRows.length > best) { best = m.dataRows.length; table = t; model = m; }
+      }
+    }
+    if (!model) model = tableModel(table);
+    const { headers, dataRows, cellsOf, span } = model;
+
+    let keep = null, missingColumns;
+    if (Array.isArray(columns) && columns.length) {
+      keep = [];
+      missingColumns = [];
+      for (const c of columns) {
+        const want = String(c);
+        let i = headers.indexOf(want);
+        if (i < 0) i = headers.findIndex((h) => h.toLowerCase() === want.toLowerCase());
+        if (i < 0) missingColumns.push(want); else keep.push(i);
+      }
+    }
+
+    let filter = null;
+    if (rowRegex) filter = textMatcher(rowRegex, { regex: true, caseSensitive });
+    else if (rowText) filter = textMatcher(rowText, { regex: false, caseSensitive });
+    const tester = filter && new RegExp(filter.source, filter.flags.replace('g', ''));
+
+    const start = Math.max(0, Math.floor(Number(offset) || 0));
+    const max = Math.max(1, Math.min(Math.floor(Number(limit) || 100), 1000));
+    const out = [];
+    let matched = 0;
+    dataRows.forEach((r, index) => {
+      const texts = new Array(headers.length).fill('');
+      let pos = 0;
+      for (const c of cellsOf(r)) {
+        if (pos < texts.length) texts[pos] = cellText(c);
+        pos += span(c);
+      }
+      if (tester && !tester.test(texts.join(' | '))) return;
+      if (matched++ < start || out.length >= max) return;
+      const cells = {};
+      for (const i of (keep || headers.map((_, j) => j))) cells[headers[i]] = texts[i];
+      const row = { index, cells, selector: sel(r) };
+      if (includeLinks) {
+        const links = [...r.querySelectorAll('a[href]')].slice(0, 20)
+          .map((a) => ({ text: cellText(a).substring(0, 120), href: a.href }));
+        if (links.length) row.links = links;
+      }
+      out.push(row);
+    });
+
+    const res = {
+      frame: framePath || undefined,
+      table: { selector: sel(table), rowCount: dataRows.length, tablesFound: candidates.length },
+      headers: keep ? keep.map((i) => headers[i]) : headers,
+      matched,
+      offset: start,
+      returned: out.length,
+      rows: out,
+    };
+    if (missingColumns && missingColumns.length) res.missingColumns = missingColumns;
+    if (start + out.length < matched) res.nextOffset = start + out.length;
+    return res;
+  }
+
   // --- Page capability probe ---
   // Best-effort diagnostics so an agent can route around a page's constraints
   // up front instead of discovering each broken tool one failed call at a
   // time. The CSP-eval check is deliberately NOT done here: content scripts
   // run in an isolated world the page CSP does not govern, so background.js
   // probes the page's MAIN world for that and merges it into the result.
-  function pageCapabilities() {
+  function pageCapabilities({ textHead = 0 } = {}) {
     const q = (s) => { try { return document.querySelector(s); } catch { return null; } };
 
     let framework = 'unknown';
@@ -735,12 +1236,84 @@
       if (el.shadowRoot) shadowRoots++;
     }
 
-    return {
+    const frameEls = [...document.querySelectorAll('iframe,frame')];
+    const bodyText = document.body ? (document.body.innerText ?? document.body.textContent ?? '') : '';
+    const head = Math.max(0, Math.min(Number(textHead) || 0, 20000));
+    let hasFocus = false;
+    try { hasFocus = document.hasFocus(); } catch { hasFocus = false; }
+
+    const out = {
+      // Page status: the fields agents kept hand-probing (title, url,
+      // readyState, body text length) so one call answers "where am I and
+      // has it loaded?".
+      url: location.href,
+      title: document.title,
+      readyState: document.readyState,
+      contentType: document.contentType || undefined,
+      visibilityState: document.visibilityState,
+      hasFocus,
+      bodyTextLength: bodyText.length,
       framework,
       monaco_present: !!(window.monaco || q('.monaco-editor')),
-      iframes_count: document.querySelectorAll('iframe,frame').length,
+      iframes_count: frameEls.length,
+      iframes: frameEls.slice(0, 20).map((el) => ({
+        selector: sel(el),
+        src: el.getAttribute('src') || undefined,
+        name: el.getAttribute('name') || undefined,
+      })),
       shadow_roots_count: shadowRoots,
+      meta_http_equiv: [...document.querySelectorAll('meta[http-equiv]')].slice(0, 20).map((m) => ({
+        httpEquiv: m.getAttribute('http-equiv'),
+        content: (m.getAttribute('content') || '').substring(0, 300),
+      })),
+      layout: layoutMetrics(),
     };
+    if (head > 0) out.textHead = bodyText.substring(0, head);
+    return out;
+  }
+
+  // Document scroll metrics plus the elements responsible for horizontal
+  // overflow. An "offender" sticks out past the right edge of the layout
+  // viewport and its parent does not, so a wide wrapper and everything inside
+  // it count once (the wrapper). The worst five come back, by overshoot.
+  function layoutMetrics() {
+    const de = document.documentElement;
+    const clientWidth = de.clientWidth;
+    const metrics = {
+      clientWidth,
+      clientHeight: de.clientHeight,
+      scrollWidth: de.scrollWidth,
+      scrollHeight: de.scrollHeight,
+      scrollX: Math.round(window.scrollX || 0),
+      scrollY: Math.round(window.scrollY || 0),
+      overflowX: de.scrollWidth > clientWidth,
+      offenders: [],
+    };
+    if (!clientWidth || !document.body) return metrics;
+    const sx = window.scrollX || 0;
+    const past = new Set();
+    const all = document.body.querySelectorAll('*');
+    if (all.length > 20000) { metrics.offendersSkipped = 'too many elements'; return metrics; }
+    for (const el of all) {
+      const r = el.getBoundingClientRect();
+      if (r.width < 1 || r.height < 1) continue;
+      if (r.right + sx > clientWidth + 1) past.add(el);
+    }
+    const roots = [];
+    for (const el of past) {
+      if (past.has(el.parentElement)) continue;
+      const r = el.getBoundingClientRect();
+      roots.push({ el, right: Math.round(r.right + sx), width: Math.round(r.width) });
+    }
+    roots.sort((a, b) => b.right - a.right);
+    metrics.offenders = roots.slice(0, 5).map(({ el, right, width }) => ({
+      selector: sel(el),
+      tag: el.tagName.toLowerCase(),
+      right,
+      width,
+      overflowBy: right - clientWidth,
+    }));
+    return metrics;
   }
 
   // Resolve a CSS selector preferring the first visible match when multiple
@@ -763,16 +1336,209 @@
     );
   }
 
+  // --- Shared element targeting (turboweb-ai5.1) ---
+  // One resolver for click, type_text, fill_input and query_elements. Every
+  // criterion is DATA from the server — a CSS selector, a substring, a regex
+  // source — never code: the regex goes through the RegExp constructor, which
+  // compiles a pattern and cannot run anything.
+  //
+  //   selector     CSS; optional when text/textRegex/within narrow the search
+  //   text         case-insensitive substring of the element's text
+  //   textRegex    regex source, or /source/flags literal form
+  //   visibleOnly  drop hidden matches (default per caller)
+  //   nth          0-based pick among the remaining matches
+  //   within       {selector, text|textRegex}: only elements inside the nearest
+  //                container matching selector whose text matches, e.g. the
+  //                quantity input in the row that mentions a part number.
+
+  const TARGET_KEYS = ['text', 'textRegex', 'within', 'nth'];
+
+  // Default candidates when a field is targeted by label/within without a
+  // selector.
+  const EDITABLE_SELECTOR = 'input:not([type=hidden]),textarea,select,' +
+    '[contenteditable=""],[contenteditable="true"]';
+
+  // True when the call uses anything beyond a plain selector.
+  function hasTargeting(p) {
+    return !!p && TARGET_KEYS.some((k) => p[k] !== undefined && p[k] !== null && p[k] !== '');
+  }
+
+  // Shown on screen: offsetParent covers display:none ancestors; fixed-position
+  // elements always have offsetParent=null, so check their style and box.
+  function isShown(el) {
+    if (el.offsetParent !== null && el.offsetParent !== undefined) return true;
+    if (!el.isConnected) return false;
+    const st = gcs(el);
+    if (st.display === 'none' || st.visibility === 'hidden') return false;
+    if (st.position === 'fixed' || el.offsetParent === undefined) {
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    }
+    return false;
+  }
+
+  function compileTextRegex(src) {
+    if (src instanceof RegExp) return src;
+    const s = String(src);
+    const lit = /^\/(.*)\/([dgimsuvy]*)$/s.exec(s);
+    try {
+      // 'g'/'y' make .test() stateful across calls — strip them.
+      return lit ? new RegExp(lit[1], lit[2].replace(/[gy]/g, '')) : new RegExp(s);
+    } catch (e) {
+      throw new Error(`textRegex ${JSON.stringify(s)} is not a valid regular expression: ${e.message}`);
+    }
+  }
+
+  const normWS = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+
+  // The text a person would use to name an element. Form fields have no text
+  // content worth matching (a <select>'s is every option), so they are named
+  // by their label, aria-label, placeholder or title; button-like inputs by
+  // their value.
+  function targetText(el) {
+    const tag = el.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+      const type = (el.type || '').toLowerCase();
+      const parts = [labelFor(el), el.getAttribute('aria-label'),
+        el.getAttribute('placeholder'), el.getAttribute('title')];
+      if (tag === 'INPUT' && /^(button|submit|reset)$/.test(type)) parts.unshift(el.value);
+      return normWS(parts.filter(Boolean).join(' '));
+    }
+    const t = normWS(el.innerText !== undefined ? el.innerText : el.textContent);
+    return t || normWS(el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('title')));
+  }
+
+  // Build a predicate from {text, textRegex}; null when neither is given.
+  function targetTextMatcher({ text, textRegex } = {}) {
+    if (textRegex !== undefined && textRegex !== null && textRegex !== '') {
+      const re = compileTextRegex(textRegex);
+      return (el) => re.test(targetText(el));
+    }
+    if (text !== undefined && text !== null && text !== '') {
+      const needle = normWS(text).toLowerCase();
+      return (el) => targetText(el).toLowerCase().includes(needle);
+    }
+    return null;
+  }
+
+  // Keep only the innermost elements: drop any that contains another kept one.
+  // "Element with text X" means the tightest box around X, not every ancestor
+  // up to <html> whose textContent also includes it.
+  function innermost(els) {
+    const set = new Set(els);
+    return els.filter((el) => {
+      for (const other of set) if (other !== el && el.contains(other)) return false;
+      return true;
+    });
+  }
+
+  function describeTarget(p) {
+    const bits = [];
+    if (p.selector) bits.push(`selector ${JSON.stringify(p.selector)}`);
+    if (p.text) bits.push(`text ${JSON.stringify(p.text)}`);
+    if (p.textRegex) bits.push(`textRegex ${JSON.stringify(String(p.textRegex))}`);
+    if (p.within) {
+      const w = p.within;
+      const wt = w.textRegex ? ` with textRegex ${JSON.stringify(String(w.textRegex))}`
+        : w.text ? ` with text ${JSON.stringify(w.text)}` : '';
+      bits.push(`within ${JSON.stringify(w.selector || '*')}${wt}`);
+    }
+    return bits.join(', ') || '(nothing)';
+  }
+
+  // Resolve every element matching the targeting params under root, in
+  // document order. Returns { matches, total, hidden } where total counts
+  // candidates before the visibility filter. Throws on bad input only.
+  function findTargets(p, root = document, { defaultSelector = '*', visibleOnly = true } = {}) {
+    const selector = p.selector || defaultSelector;
+    const match = targetTextMatcher(p);
+
+    let scopes = [root];
+    if (p.within) {
+      const w = typeof p.within === 'object' ? p.within : { selector: String(p.within) };
+      if (!w.selector && !w.text && !w.textRegex) throw new Error('within needs a selector, text or textRegex');
+      const wMatch = targetTextMatcher(w);
+      let containers = Array.from(root.querySelectorAll(w.selector || '*'));
+      if (wMatch) containers = containers.filter(wMatch);
+      // The nearest container: a <table> that contains the row also contains
+      // the text, so without this "within tr" would leak into sibling rows of
+      // an enclosing table row.
+      scopes = innermost(containers);
+      if (!scopes.length) {
+        return { matches: [], total: 0, hidden: 0, noScope: true };
+      }
+    }
+
+    const seen = new Set();
+    let cands = [];
+    for (const scope of scopes) {
+      for (const el of scope.querySelectorAll(selector)) {
+        if (!seen.has(el)) { seen.add(el); cands.push(el); }
+      }
+    }
+    if (match) {
+      cands = cands.filter(match);
+      // Without a selector, "*" matches every ancestor of the text too.
+      if (!p.selector) cands = innermost(cands);
+    }
+    const total = cands.length;
+    let hidden = 0;
+    if (visibleOnly) {
+      const shown = cands.filter(isShown);
+      hidden = total - shown.length;
+      cands = shown;
+    }
+    return { matches: cands, total, hidden };
+  }
+
+  // Resolve exactly one element. With only a selector this behaves like
+  // resolveVisible (prefer the first visible match, explain when all are
+  // hidden) so existing calls keep their results and error messages.
+  function resolveElement(p, root = document, { defaultSelector = '*', visibleOnly } = {}) {
+    if (!p.selector && !hasTargeting(p)) throw new Error('Provide selector, text, textRegex or within');
+    if (!hasTargeting(p) && p.visibleOnly !== false) {
+      const { el, hiddenSkipped } = resolveVisible(p.selector, root);
+      return { el, count: 1, hiddenSkipped };
+    }
+    const vis = p.visibleOnly !== undefined ? p.visibleOnly !== false : (visibleOnly !== undefined ? visibleOnly : true);
+    const { matches, total, hidden, noScope } = findTargets(p, root, { defaultSelector, visibleOnly: vis });
+    const what = describeTarget({ ...p, selector: p.selector || (defaultSelector !== '*' ? defaultSelector : '') });
+    if (noScope) throw new Error(`Element not found: no container matched ${describeTarget({ within: p.within })}`);
+    if (!matches.length) {
+      if (total > 0 && hidden === total) {
+        throw new Error(`Element not found: ${total} element(s) matched ${what} but all are hidden. ` +
+          'Pass visibleOnly:false to target hidden elements.');
+      }
+      throw new Error(`Element not found: nothing matched ${what}`);
+    }
+    const nth = p.nth === undefined || p.nth === null ? 0 : Number(p.nth);
+    if (!Number.isInteger(nth) || nth < 0) throw new Error(`nth must be a non-negative integer, got ${p.nth}`);
+    if (nth >= matches.length) {
+      throw new Error(`nth=${nth} is out of range: ${matches.length} element(s) matched ${what} (nth is 0-based)`);
+    }
+    return { el: matches[nth], count: matches.length, hiddenSkipped: hidden };
+  }
+
+  // Human-readable note for a resolution that skipped or chose among matches.
+  function targetNote(res, verb) {
+    const parts = [];
+    if (res.hiddenSkipped > 0) parts.push(`Skipped ${res.hiddenSkipped} hidden duplicate(s)`);
+    if (res.count > 1) parts.push(`${res.count} elements matched`);
+    if (!parts.length) return null;
+    return `${parts.join('; ')} — ${verb} ${res.el.id ? '#' + res.el.id : sel(res.el)}`;
+  }
+
   // --- Click ---
-  function clickElement({ selector, x, y, frame }) {
+  function clickElement(params) {
+    const { selector, x, y, frame } = params;
     let el;
     let selectorNote = null;
     let off = { x: 0, y: 0 }, framePath = '';
-    if (selector) {
+    if (selector || hasTargeting(params)) {
       const ctx = frameCtx(frame); off = ctx.off; framePath = ctx.framePath;
-      const { el: resolved, hiddenSkipped } = resolveVisible(selector, ctx.root);
-      el = resolved;
-      if (hiddenSkipped > 0) selectorNote = `Skipped ${hiddenSkipped} hidden duplicate(s) — used ${el.id ? '#' + el.id : sel(el)}`;
+      const res = resolveElement(params, ctx.root);
+      el = res.el;
+      selectorNote = targetNote(res, 'used');
     } else if (x !== undefined && y !== undefined) {
       // Hit-test descends through same-origin iframes — a coordinate click no
       // longer stops at the <iframe> wrapper and lands on the real leaf element.
@@ -938,13 +1704,20 @@
   }
 
   // --- Type text ---
-  function typeText({ selector, text, clear = false, pressEnter = false, frame }) {
+  function typeText(params) {
+    const { selector, text, clear = false, pressEnter = false, frame } = params;
     let el, selectorNote = null;
     const ctx = frameCtx(frame);
-    if (selector) {
-      const { el: resolved, hiddenSkipped } = resolveVisible(selector, ctx.root);
-      el = resolved;
-      if (hiddenSkipped > 0) selectorNote = `Skipped ${hiddenSkipped} hidden duplicate(s) — typed into ${el.id ? '#' + el.id : sel(el)}`;
+    // `text` is what to type, so type_text names its field matcher
+    // targetText/targetTextRegex (matched against label, placeholder…).
+    const target = {
+      selector, text: params.targetText, textRegex: params.targetTextRegex,
+      within: params.within, nth: params.nth, visibleOnly: params.visibleOnly,
+    };
+    if (selector || hasTargeting(target)) {
+      const res = resolveElement(target, ctx.root, { defaultSelector: EDITABLE_SELECTOR });
+      el = res.el;
+      selectorNote = targetNote(res, 'typed into');
     } else {
       el = ctx.root.activeElement;
       if (!el) throw new Error('No active element to type into');
@@ -1017,15 +1790,70 @@
     return out;
   }
 
+  // Pick a <select> option (turboweb-ai5.11). optionRegex tests the option's
+  // visible text; optionText matches it exactly (case- and space-insensitive),
+  // then as a substring; a plain value matches option.value first and falls
+  // back to the visible text, since agents usually know the label ("China"),
+  // not the opaque value ("CN" or "37").
+  function pickOption(el, { value, optionText, optionRegex }) {
+    const opts = Array.from(el.options);
+    const textOf = (o) => normWS(o.text).toLowerCase();
+    let idx = -1, matchedBy = null;
+    if (optionRegex !== undefined && optionRegex !== null && optionRegex !== '') {
+      const re = compileTextRegex(optionRegex);
+      idx = opts.findIndex((o) => re.test(normWS(o.text)));
+      matchedBy = 'optionRegex';
+    } else if (optionText !== undefined && optionText !== null && optionText !== '') {
+      const want = normWS(optionText).toLowerCase();
+      idx = opts.findIndex((o) => textOf(o) === want);
+      if (idx < 0) idx = opts.findIndex((o) => textOf(o).includes(want));
+      matchedBy = 'optionText';
+    } else if (value !== undefined && value !== null) {
+      const v = String(value);
+      idx = opts.findIndex((o) => o.value === v);
+      matchedBy = 'value';
+      if (idx < 0) {
+        const want = normWS(v).toLowerCase();
+        idx = opts.findIndex((o) => textOf(o) === want);
+        matchedBy = 'text';
+      }
+    } else {
+      throw new Error('fill_input on a <select> needs value, optionText or optionRegex');
+    }
+    if (idx < 0) {
+      const list = opts.slice(0, 30).map((o) => `${JSON.stringify(o.value)}=${JSON.stringify(normWS(o.text))}`).join(', ');
+      const asked = matchedBy === 'optionRegex' ? `optionRegex ${JSON.stringify(String(optionRegex))}`
+        : matchedBy === 'optionText' ? `optionText ${JSON.stringify(optionText)}`
+          : `value ${JSON.stringify(String(value))}`;
+      throw new Error(`fill_input: no option matches ${asked}. Options (value=text): ${list}` +
+        (opts.length > 30 ? ` … and ${opts.length - 30} more` : ''));
+    }
+    return { idx, option: opts[idx], matchedBy };
+  }
+
+  // Leave the field the way a person tabbing out would: blur + focusout.
+  // Validation on many sites (Angular touched state, Mouser/RS quantity
+  // boxes) runs only then.
+  function blurField(el) {
+    const doc = el.ownerDocument || document;
+    if (doc.activeElement === el) { el.blur(); return; }
+    el.dispatchEvent(new FocusEvent('blur', { bubbles: false }));
+    el.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+  }
+
   // --- Fill input (React-compatible form fill) ---
   // Resolves the visible element when a selector matches multiple (Fix 1),
   // uses the native prototype value setter so React's change-tracker sees a
-  // delta, dispatches input+change events, and verifies the value stuck.
-  // Works for <input>, <textarea>, and <select>. Use type_text for
-  // contenteditable hosts (CKEditor, Quill, etc.).
-  function fillInput({ selector, value, frame }) {
+  // delta, dispatches input+change events (+ blur on request), and verifies
+  // the value stuck. Works for <input>, <textarea>, and <select>. Use
+  // type_text for contenteditable hosts (CKEditor, Quill, etc.).
+  function fillInput(params) {
+    const { value, frame, optionText, optionRegex, blur = false } = params;
     const ctx = frameCtx(frame);
-    const { el, hiddenSkipped } = resolveVisible(selector, ctx.root);
+    // Without a selector, text/within pick a field by its label or row:
+    // e.g. {within:{selector:'tr', text:'200-SSQ12501SD'}} → that row's input.
+    const res = resolveElement(params, ctx.root, { defaultSelector: EDITABLE_SELECTOR });
+    const { el } = res;
     const tag = el.tagName;
     const ownerWin = (el.ownerDocument && el.ownerDocument.defaultView) || window;
     if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
@@ -1034,15 +1862,34 @@
         `Use type_text for contenteditable, or click for buttons.`
       );
     }
+    if (tag !== 'SELECT' && (optionText || optionRegex)) {
+      throw new Error(`fill_input: optionText/optionRegex apply to <select> only; this is <${tag.toLowerCase()}>. Pass value.`);
+    }
+    if (tag !== 'SELECT' && (value === undefined || value === null)) {
+      throw new Error('fill_input: value is required');
+    }
 
     el.focus();
 
     if (tag === 'SELECT') {
-      el.value = value;
+      const { idx, option, matchedBy } = pickOption(el, { value, optionText, optionRegex });
+      const before = el.selectedIndex;
+      // selectedIndex, not .value: several options can share one value.
+      el.selectedIndex = idx;
+      // A real pick fires input, then change — listeners exist on both.
+      el.dispatchEvent(new Event('input', { bubbles: true }));
       el.dispatchEvent(new Event('change', { bubbles: true }));
-      const stuck = el.value === value;
-      const out = { filled: stuck, selector: sel(el), id: el.id || null, value: el.value };
-      if (hiddenSkipped > 0) out.note = `Skipped ${hiddenSkipped} hidden duplicate(s) — filled ${el.id ? '#' + el.id : sel(el)}`;
+      if (blur) blurField(el);
+      const stuck = el.selectedIndex === idx;
+      const out = {
+        filled: stuck, selector: sel(el), id: el.id || null,
+        value: el.value, selectedText: normWS(option.text), matchedBy,
+      };
+      if (before === idx) out.unchanged = true;
+      if (option.disabled) out.hint = 'The chosen option is disabled; the site may ignore it.';
+      if (!stuck) out.hint = `Selection did not stick — a script reset it to "${normWS(el.options[el.selectedIndex]?.text)}".`;
+      const note = targetNote(res, 'filled');
+      if (note) out.note = note;
       return out;
     }
 
@@ -1053,10 +1900,12 @@
     nativeSetter.call(el, value);
     dispatchInput(el, 'insertReplacementText', value);
     el.dispatchEvent(new Event('change', { bubbles: true }));
+    if (blur) blurField(el);
 
     const stuck = el.value === value;
     const out = { filled: stuck, selector: sel(el), id: el.id || null, value: el.value };
-    if (hiddenSkipped > 0) out.note = `Skipped ${hiddenSkipped} hidden duplicate(s) — filled ${el.id ? '#' + el.id : sel(el)}`;
+    const note = targetNote(res, 'filled');
+    if (note) out.note = note;
     if (!stuck) {
       out.hint =
         `Value did not stick — the field may be disabled, capped by maxlength, ` +
@@ -1103,7 +1952,8 @@
   // Runs in the user's real session, so logged-in and challenge-cleared pages
   // come out as the user sees them. Serializes a clone so the live page is
   // untouched, carrying over state that outerHTML alone would lose.
-  async function capturePage({ scroll = true } = {}) {
+  async function capturePage({ scroll = true, inlineResources = false, stripScripts = false,
+    maxResourceBytes, maxTotalBytes } = {}) {
     if (scroll) {
       const sleep = (ms) => new Promise(r => setTimeout(r, ms));
       const startY = window.scrollY;
@@ -1150,9 +2000,243 @@
           break;
       }
     }
+    if (stripScripts) {
+      clone.querySelectorAll('script, link[rel~="modulepreload"], link[rel~="preload"][as="script"]')
+        .forEach(n => n.remove());
+    }
+    let resources;
+    if (inlineResources) {
+      resources = await inlineCaptureResources(clone, { maxResourceBytes, maxTotalBytes });
+    }
     const dt = document.doctype ? new XMLSerializer().serializeToString(document.doctype) : '';
     const html = dt + clone.outerHTML;
-    return { url: location.href, title: document.title, html, length: html.length };
+    const out = { url: location.href, title: document.title, html, length: html.length };
+    if (resources) out.resources = resources;
+    return out;
+  }
+
+  // --- capture_page inlineResources ---
+  // Fetches stylesheets (following @import), CSS url() targets (images,
+  // fonts), <img> current sources and icons with the page's session, and
+  // inlines them as data: URIs so the capture renders offline. Fetching is
+  // fixed code over URLs taken from the page; nothing server-sent runs.
+  // Same-origin requests carry cookies. A cross-origin request the page's
+  // CORS rules refuse is retried by the background script, which has host
+  // permissions. Each file and the total are capped; anything over a cap is
+  // left as its original URL and counted in `skipped`.
+  const CAPTURE_DEFAULT_MAX_RESOURCE = 5 * 1024 * 1024;
+  const CAPTURE_DEFAULT_MAX_TOTAL = 25 * 1024 * 1024;
+  const CAPTURE_HARD_MAX_TOTAL = 40 * 1024 * 1024; // runtime messages top out at 64 MiB of JSON
+  const CAPTURE_MAX_IMPORT_DEPTH = 4;
+  const CAPTURE_CONCURRENCY = 6;
+
+  function blobToDataUrl(blob) {
+    return new Promise((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = () => resolve(r.result);
+      r.onerror = () => reject(r.error || new Error('read failed'));
+      r.readAsDataURL(blob);
+    });
+  }
+
+  function blobToText(blob) {
+    return new Promise((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = () => resolve(String(r.result || ''));
+      r.onerror = () => reject(r.error || new Error('read failed'));
+      r.readAsText(blob);
+    });
+  }
+
+  function captureFetchViaBackground(url, maxBytes) {
+    return new Promise((resolve, reject) => {
+      try {
+        chrome.runtime.sendMessage({ action: '__capture_fetch', url, maxBytes }, (resp) => {
+          const le = chrome.runtime.lastError;
+          if (le) return reject(new Error(le.message));
+          if (!resp || resp.error) return reject(new Error(resp?.error || 'no response'));
+          if (resp.tooLarge) return resolve({ tooLarge: true, size: resp.size });
+          const bin = atob(resp.b64 || '');
+          const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+          resolve({ blob: new Blob([bytes], { type: resp.contentType || '' }) });
+        });
+      } catch (e) { reject(e); }
+    });
+  }
+
+  function createCaptureInliner({ maxResourceBytes, maxTotalBytes } = {}) {
+    const perFile = Math.max(1, Math.min(Number(maxResourceBytes) || CAPTURE_DEFAULT_MAX_RESOURCE, CAPTURE_HARD_MAX_TOTAL));
+    const total = Math.max(1, Math.min(Number(maxTotalBytes) || CAPTURE_DEFAULT_MAX_TOTAL, CAPTURE_HARD_MAX_TOTAL));
+    const stats = { css: 0, img: 0, font: 0, other: 0, bytes: 0, skipped: 0, failed: 0,
+      maxResourceBytes: perFile, maxTotalBytes: total, failures: [] };
+    const cache = new Map(); // url -> Promise<Blob|null>
+    const note = (url, reason) => {
+      if (stats.failures.length < 25) stats.failures.push({ url: String(url).slice(0, 300), reason });
+    };
+
+    async function fetchBlob(url) {
+      const sameOrigin = new URL(url).origin === location.origin;
+      let resp = null;
+      try {
+        resp = await fetch(url, { credentials: sameOrigin ? 'include' : 'omit' });
+      } catch (e) {
+        if (sameOrigin) throw e;
+      }
+      if (resp && resp.ok) {
+        const len = Number(resp.headers?.get?.('content-length')) || 0;
+        if (len > perFile) return { tooLarge: true, size: len };
+        return { blob: await resp.blob() };
+      }
+      if (resp && !resp.ok) throw new Error('HTTP ' + resp.status);
+      // Cross-origin and refused by CORS: let the background fetch it.
+      return await captureFetchViaBackground(url, perFile);
+    }
+
+    // get resolves a URL to a Blob within the caps, or null (counted).
+    function get(url) {
+      if (cache.has(url)) return cache.get(url);
+      const p = (async () => {
+        try {
+          const r = await fetchBlob(url);
+          if (r.tooLarge || r.blob.size > perFile) {
+            stats.skipped++; note(url, 'over maxResourceBytes'); return null;
+          }
+          if (stats.bytes + r.blob.size > total) {
+            stats.skipped++; note(url, 'over maxTotalBytes'); return null;
+          }
+          stats.bytes += r.blob.size;
+          return r.blob;
+        } catch (e) {
+          stats.failed++; note(url, String(e?.message || e).slice(0, 200)); return null;
+        }
+      })();
+      cache.set(url, p);
+      return p;
+    }
+
+    function absolutize(raw, base) {
+      const u = String(raw || '').trim();
+      if (!u || /^(data|blob|about|javascript):/i.test(u) || u.startsWith('#')) return null;
+      try {
+        const abs = new URL(u, base);
+        return /^https?:$/.test(abs.protocol) ? abs.href : null;
+      } catch { return null; }
+    }
+
+    function kindOf(blob, fallback) {
+      const t = (blob.type || '').toLowerCase();
+      if (t.startsWith('image/')) return 'img';
+      if (t.startsWith('font/') || /woff|truetype|opentype|font/.test(t)) return 'font';
+      return fallback;
+    }
+
+    const counted = new Set(); // stats count distinct files, not uses
+    async function dataUrlFor(url, fallbackKind) {
+      const blob = await get(url);
+      if (!blob) return null;
+      if (!counted.has(url)) { counted.add(url); stats[kindOf(blob, fallbackKind)]++; }
+      return await blobToDataUrl(blob);
+    }
+
+    // rewriteCss inlines @import (recursively) and url() targets.
+    async function rewriteCss(text, base, depth = 0) {
+      let css = String(text || '');
+      const importRe = /@import\s+(?:url\(\s*(['"]?)([^'")]+)\1\s*\)|(['"])([^'"]+)\3)([^;]*);/gi;
+      const imports = [];
+      css.replace(importRe, (m, _q1, u1, _q2, u2, media) => { imports.push({ m, url: u1 || u2, media: (media || '').trim() }); return m; });
+      for (const imp of imports) {
+        const abs = absolutize(imp.url, base);
+        if (!abs || depth >= CAPTURE_MAX_IMPORT_DEPTH) continue;
+        const blob = await get(abs);
+        if (!blob) continue;
+        stats.css++;
+        let inner = await rewriteCss(await blobToText(blob), abs, depth + 1);
+        if (imp.media) inner = '@media ' + imp.media + ' {\n' + inner + '\n}';
+        css = css.replace(imp.m, () => inner);
+      }
+      const urlRe = /url\(\s*(['"]?)([^'")]+)\1\s*\)/gi;
+      const found = new Map();
+      css.replace(urlRe, (m, _q, u) => { found.set(m, u); return m; });
+      const entries = [...found.entries()];
+      const replaced = new Map();
+      await pool(entries, async ([m, u]) => {
+        const abs = absolutize(u, base);
+        if (!abs) return;
+        const d = await dataUrlFor(abs, 'other');
+        if (d) replaced.set(m, 'url("' + d + '")');
+      });
+      if (replaced.size) css = css.replace(urlRe, (m) => replaced.get(m) || m);
+      return css;
+    }
+
+    return { get, dataUrlFor, rewriteCss, absolutize, stats };
+  }
+
+  async function pool(items, worker, n = CAPTURE_CONCURRENCY) {
+    let i = 0;
+    const run = async () => { while (i < items.length) { const it = items[i++]; await worker(it); } };
+    await Promise.all(Array.from({ length: Math.min(n, items.length) }, run));
+  }
+
+  async function inlineCaptureResources(clone, opts) {
+    const inl = createCaptureInliner(opts);
+    const base = document.baseURI;
+
+    // 1. External stylesheets -> <style>.
+    const links = [...clone.querySelectorAll('link[rel~="stylesheet"][href]')];
+    await pool(links, async (link) => {
+      const abs = inl.absolutize(link.getAttribute('href'), base);
+      if (!abs) return;
+      const blob = await inl.get(abs);
+      if (!blob) return;
+      inl.stats.css++;
+      const style = document.createElement('style');
+      if (link.media) style.setAttribute('media', link.media);
+      style.setAttribute('data-turbo-inlined-from', abs);
+      style.textContent = await inl.rewriteCss(await blobToText(blob), abs);
+      link.replaceWith(style);
+    });
+
+    // 2. <style> blocks and style="" attributes.
+    for (const st of clone.querySelectorAll('style:not([data-turbo-inlined-from])')) {
+      if (/url\(|@import/i.test(st.textContent)) st.textContent = await inl.rewriteCss(st.textContent, base);
+    }
+    const styled = [...clone.querySelectorAll('[style*="url("]')];
+    await pool(styled, async (el) => {
+      el.setAttribute('style', await inl.rewriteCss(el.getAttribute('style'), base));
+    });
+
+    // 3. <img>: inline what the browser actually shows (currentSrc), then
+    //    drop srcset/<source> so a viewer can't pick a different candidate.
+    const liveImgs = document.documentElement.querySelectorAll('img');
+    const cloneImgs = clone.querySelectorAll('img');
+    const pairs = [];
+    for (let i = 0; i < liveImgs.length && i < cloneImgs.length; i++) pairs.push([liveImgs[i], cloneImgs[i]]);
+    await pool(pairs, async ([live, c]) => {
+      const abs = inl.absolutize(live.currentSrc || live.src, base);
+      if (!abs) return;
+      const d = await inl.dataUrlFor(abs, 'img');
+      if (!d) return;
+      c.setAttribute('src', d);
+      c.removeAttribute('srcset');
+      c.removeAttribute('sizes');
+      c.removeAttribute('loading');
+      if (c.parentElement?.tagName === 'PICTURE') {
+        c.parentElement.querySelectorAll('source').forEach(srcEl => srcEl.remove());
+      }
+    });
+
+    // 4. Icons.
+    const icons = [...clone.querySelectorAll('link[rel~="icon"][href], link[rel~="apple-touch-icon"][href]')];
+    await pool(icons, async (l) => {
+      const abs = inl.absolutize(l.getAttribute('href'), base);
+      if (!abs) return;
+      const d = await inl.dataUrlFor(abs, 'img');
+      if (d) l.setAttribute('href', d);
+    });
+
+    return inl.stats;
   }
 
   function getHTML({ selector, outer = false, maxDepth = 0, maxLength = 200000, frame }) {
@@ -1445,52 +2529,97 @@
   }
 
   // --- Drag-and-drop file upload (non-CDP fallback) ----------------------
-  // Synthesizes a real File and drops it on a drop zone, or assigns it to an
-  // <input type=file>. This never touches chrome.debugger, so it works when
+  // Synthesizes real Files and drops them on a drop zone, or assigns them to
+  // an <input type=file>. This never touches chrome.debugger, so it works when
   // CDP is unavailable and in Firefox.
   //
-  // The file bytes are fetched here, in the content script's isolated world,
-  // which is NOT subject to the page's CSP connect-src — so a strict page
-  // CSP can't block the loopback fetch. The Blob is then handed to a
-  // MAIN-world script (via injectScript / window.postMessage) so that the
-  // File/DataTransfer/DragEvent are constructed in the page's own JS realm —
-  // framework `instanceof File` checks and React's nativeEvent reads then
-  // pass. See design/drag_drop_file.md §3.3.
-  async function dragDropFile({ selector, fileName, mimeType, size, fileToken, fileHostPort }) {
+  // The bytes normally arrive in `files` ([{name, mimeType, size, b64}]),
+  // fetched from the loopback file host by the BACKGROUND script: a page
+  // fetch from an HTTPS page to http://127.0.0.1 can be refused (private
+  // network / mixed content rules), the extension's own fetch cannot. The
+  // legacy {fileToken, fileHostPort} form (an older background script) still
+  // fetches here. The Blobs are then handed to a MAIN-world script (via
+  // runDropInPage / window.postMessage) so that the File/DataTransfer/
+  // DragEvent are constructed in the page's own JS realm — framework
+  // `instanceof File` checks and React's nativeEvent reads then pass. See
+  // design/drag_drop_file.md §3.3.
+  //
+  // inputOnly (set_input_files' fallback): walk a wrapper to its descendant
+  // <input type=file>, skip the visible-size check (file inputs are usually
+  // hidden), and refuse anything that is not a file input.
+  function b64ToBlob(b64, type) {
+    const bin = atob(b64 || '');
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new Blob([bytes], { type: type || 'application/octet-stream' });
+  }
+
+  async function dragDropFile({ selector, files, inputOnly, fileName, mimeType, size, fileToken, fileHostPort }) {
     if (!selector) throw new Error('selector is required');
 
-    // 1. Resolve + sanity-check the target before fetching anything.
-    const target = document.querySelector(selector);
+    // 1. Resolve + sanity-check the target before touching any bytes.
+    let target = document.querySelector(selector);
     if (!target) throw new Error('No element matches selector: ' + selector);
-    const rect = target.getBoundingClientRect();
-    if (rect.width < 1 && rect.height < 1) {
-      throw new Error('Target element has a zero-size bounding box: ' + selector +
-        ' (an invisible element is almost certainly the wrong drop target)');
-    }
-
-    // 2. Fetch the file bytes from the loopback file host. Done here in the
-    //    isolated world so the page's CSP can't block it. A single-use
-    //    token gates the endpoint server-side.
-    const url = 'http://127.0.0.1:' + fileHostPort + '/file/' + fileToken;
-    let blob;
-    try {
-      const resp = await fetch(url);
-      if (!resp.ok) {
-        throw new Error('file host returned HTTP ' + resp.status +
-          (resp.status === 410 ? ' (file grant expired or already used — retry)' : ''));
+    if (inputOnly) {
+      if (!(target.tagName === 'INPUT' && target.type === 'file')) {
+        const inner = target.querySelector && target.querySelector('input[type=file]');
+        if (!inner) throw new Error('No <input type=file> resolved from selector ' + JSON.stringify(selector));
+        target = inner;
       }
-      blob = await resp.blob();
-    } catch (e) {
-      // Distinguish an unreachable host from an HTTP error.
-      const m = String(e?.message || e);
-      if (/HTTP \d/.test(m)) throw new Error('drag_drop_file: ' + m);
-      throw new Error('drag_drop_file: could not reach the loopback file host at ' + url + ' (' + m + ')');
+      const n = Array.isArray(files) ? files.length : 1;
+      if (!target.multiple && n > 1) throw new Error("Input is not 'multiple' but " + n + ' files were provided');
+    } else {
+      const rect = target.getBoundingClientRect();
+      if (rect.width < 1 && rect.height < 1) {
+        throw new Error('Target element has a zero-size bounding box: ' + selector +
+          ' (an invisible element is almost certainly the wrong drop target)');
+      }
     }
 
-    // 3. Hand the Blob to a MAIN-world script which builds the File +
-    //    DataTransfer in the page realm and dispatches the drop. Blobs
-    //    structured-clone cleanly across the postMessage realm boundary.
-    return await runDropInPage(selector, blob, fileName, mimeType, size);
+    // 2. Materialise the Blobs.
+    let items;
+    if (Array.isArray(files) && files.length) {
+      items = files.map(f => ({
+        blob: b64ToBlob(f.b64, f.mimeType),
+        name: f.name || 'file',
+        type: f.mimeType || 'application/octet-stream',
+        size: f.size,
+      }));
+    } else {
+      // Legacy: fetch the single grant from the page's isolated world.
+      const url = 'http://127.0.0.1:' + fileHostPort + '/file/' + fileToken;
+      let blob;
+      try {
+        const resp = await fetch(url);
+        if (!resp.ok) {
+          throw new Error('file host returned HTTP ' + resp.status +
+            (resp.status === 410 ? ' (file grant expired or already used — retry)' : ''));
+        }
+        blob = await resp.blob();
+      } catch (e) {
+        // Distinguish an unreachable host from an HTTP error.
+        const m = String(e?.message || e);
+        if (/HTTP \d/.test(m)) throw new Error('drag_drop_file: ' + m);
+        throw new Error('drag_drop_file: could not reach the loopback file host at ' + url + ' (' + m + ')');
+      }
+      items = [{ blob, name: fileName || 'file', type: mimeType || 'application/octet-stream', size }];
+    }
+
+    // 3. Tag the resolved element so the MAIN-world script finds exactly it
+    //    (the selector may name a wrapper that inputOnly walked past).
+    const mark = 'd' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+    target.setAttribute('data-turbo-drop-target', mark);
+    try {
+      const r = await runDropInPage('[data-turbo-drop-target="' + mark + '"]', items);
+      r.selector = selector;
+      if (inputOnly) {
+        r.name = target.name || null;
+        r.multiple = !!target.multiple;
+      }
+      return r;
+    } finally {
+      target.removeAttribute('data-turbo-drop-target');
+    }
   }
 
   // __turboPerformDrop is the page-realm drop logic. It is defined here so
@@ -1505,13 +2634,19 @@
   // CDP-free §3.5 path) versus a drop zone (dispatches the real browser
   // dragenter/dragover/drop choreography), and returns which path ran plus a
   // best-effort "did the widget react" observation.
-  async function __turboPerformDrop(el, blob, fileName, mimeType) {
-    const file = new File([blob], fileName || 'file', {
-      type: mimeType || 'application/octet-stream',
-      lastModified: Date.now(),
-    });
+  async function __turboPerformDrop(el, blobOrItems, fileName, mimeType) {
+    // Either (el, blob, name, type) for one file, or (el, [{blob, name, type}])
+    // for several.
+    const items = Array.isArray(blobOrItems)
+      ? blobOrItems
+      : [{ blob: blobOrItems, name: fileName, type: mimeType }];
     const dt = new DataTransfer();
-    dt.items.add(file); // dt.files is now [file]
+    for (const it of items) {
+      dt.items.add(new File([it.blob], it.name || 'file', {
+        type: it.type || 'application/octet-stream',
+        lastModified: Date.now(),
+      }));
+    }
 
     // Best-effort reaction probe: watch the target subtree for any DOM
     // mutation in a short window. Uploads are often async/silent, so a
@@ -1576,8 +2711,9 @@
   }
 
   // runDropInPage injects a MAIN-world <script> that runs __turboPerformDrop,
-  // transfers the Blob to it via window.postMessage, and resolves with the
-  // script's result.
+  // transfers the Blobs to it via window.postMessage, and resolves with the
+  // script's result. `items` is [{blob, name, type, size}]; the legacy
+  // (selector, blob, fileName, mimeType, size) form is still accepted.
   //
   // The isolated world and the MAIN world have *separate* `window` objects,
   // so the Blob cannot be passed via a shared global — it is sent over
@@ -1585,7 +2721,11 @@
   // the injected script awaits its arrival before dispatching. The script is
   // injected first (it installs its Blob listener synchronously) and the
   // Blob posted after, so the message is guaranteed to be heard.
-  function runDropInPage(selector, blob, fileName, mimeType, size) {
+  function runDropInPage(selector, itemsOrBlob, fileName, mimeType, size) {
+    const items = Array.isArray(itemsOrBlob)
+      ? itemsOrBlob
+      : [{ blob: itemsOrBlob, name: fileName || 'file', type: mimeType || 'application/octet-stream', size }];
+    const describe = (it) => ({ name: it.name, size: it.size, type: it.type });
     return new Promise((resolve, reject) => {
       const cbName  = '__turbo_drop_cb_'  + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
       const blobMsg = '__turbo_drop_blob_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
@@ -1599,14 +2739,16 @@
         if (event.data.error) { reject(new Error(event.data.error)); return; }
         const r = event.data.result || {};
         if (r.error) { reject(new Error(r.error)); return; }
-        resolve({
+        const out = {
           dropped: true,
           selector,
           method: r.method,
-          file: { name: fileName, size, type: mimeType },
+          file: describe(items[0]),
           events_dispatched: r.events_dispatched || [],
           warnings: r.warnings || [],
-        });
+        };
+        if (items.length > 1) out.files = items.map(describe);
+        resolve(out);
       }
       window.addEventListener('message', listener);
 
@@ -1619,23 +2761,23 @@
         (async function() {
           const performDrop = ${__turboPerformDrop.toString()};
           try {
-            const blob = await new Promise((res, rej) => {
+            const items = await new Promise((res, rej) => {
               const to = setTimeout(() => {
                 window.removeEventListener('message', h);
-                rej(new Error('file blob was not delivered to the page'));
+                rej(new Error('file blobs were not delivered to the page'));
               }, 5000);
               function h(ev) {
                 if (ev.data && ev.data.type === ${JSON.stringify(blobMsg)}) {
                   clearTimeout(to);
                   window.removeEventListener('message', h);
-                  res(ev.data.blob);
+                  res(ev.data.items);
                 }
               }
               window.addEventListener('message', h);
             });
             const el = document.querySelector(${JSON.stringify(selector)});
             if (!el) throw new Error('target element disappeared before drop: ' + ${JSON.stringify(selector)});
-            const __r = await performDrop(el, blob, ${JSON.stringify(fileName || 'file')}, ${JSON.stringify(mimeType || 'application/octet-stream')});
+            const __r = await performDrop(el, items);
             window.postMessage({ type: ${JSON.stringify(cbName)}, result: __r }, '*');
           } catch (e) {
             window.postMessage({ type: ${JSON.stringify(cbName)}, error: e.message }, '*');
@@ -1645,8 +2787,8 @@
       (document.head || document.documentElement).appendChild(script);
       script.remove();
 
-      // Hand the Blob to the page realm (structured clone).
-      window.postMessage({ type: blobMsg, blob }, '*');
+      // Hand the Blobs to the page realm (structured clone).
+      window.postMessage({ type: blobMsg, items: items.map(it => ({ blob: it.blob, name: it.name, type: it.type })) }, '*');
 
       // Timeout guard: blob-wait + 1.5s reaction window + injection overhead.
       setTimeout(() => {
@@ -2809,11 +3951,27 @@
       return clientLabel.split('/').pop();
     }
 
+    // The element a synthetic action will hit, for the cursor animation:
+    // the shared resolver when the call uses text/within/nth targeting, else
+    // the plain selector. Best effort — a miss just skips the animation.
+    function locateForCursor(action, params) {
+      const t = action === 'type_text'
+        ? { selector: params.selector, text: params.targetText, textRegex: params.targetTextRegex,
+          within: params.within, nth: params.nth, visibleOnly: params.visibleOnly }
+        : params;
+      try {
+        if (!hasTargeting(t)) return t.selector ? document.querySelector(t.selector) : null;
+        if (params.frame) return null; // resolved inside the frame, not here
+        const def = action === 'click' ? '*' : EDITABLE_SELECTOR;
+        return resolveElement(t, document, { defaultSelector: def }).el;
+      } catch { return null; }
+    }
+
     function resolveTarget(action, params) {
       if (!params) return null;
       if (action === 'click' || action === 'cdp_click') {
-        if (params.selector) {
-          const el = document.querySelector(params.selector);
+        if (params.selector || (action === 'click' && hasTargeting(params))) {
+          const el = action === 'click' ? locateForCursor(action, params) : document.querySelector(params.selector);
           if (el) {
             const r = el.getBoundingClientRect();
             return { el, x: r.left + r.width / 2, y: r.top + r.height / 2, bbox: r };
@@ -2823,8 +3981,8 @@
           return { x: params.x, y: params.y };
         }
       }
-      if ((action === 'type_text' || action === 'fill_input') && params.selector) {
-        const el = document.querySelector(params.selector);
+      if (action === 'type_text' || action === 'fill_input') {
+        const el = locateForCursor(action, params);
         if (el) {
           const r = el.getBoundingClientRect();
           return { el, x: r.left + Math.min(20, r.width / 4), y: r.top + r.height / 2, bbox: r, type: 'type' };
@@ -2884,7 +4042,7 @@
     const READING_ACTIONS = new Set([
       'find_text', 'extract_text', 'inspect', 'get_interactive_map',
       'get_html', 'page_yaml', 'get_page_structure', 'dom_snapshot',
-      'get_accessibility_tree', 'query_elements', 'describe', 'turbo_snapshot',
+      'get_accessibility_tree', 'query_elements', 'read_form', 'extract_table', 'describe', 'turbo_snapshot',
       'list_frames',
     ]);
 
@@ -2908,6 +4066,8 @@
       ['dom_snapshot',        'sweep'],
       ['get_accessibility_tree', 'sweep'],
       ['query_elements',      'sweep'],
+      ['read_form',           'sweep'],
+      ['extract_table',       'sweep'],
       ['list_frames',         'sweep'],
       // Browser-state read → corner pulse
       ['get_cookies',         'pulse'],
@@ -3300,6 +4460,406 @@
     };
   }
 
+  // --- page_fetch (turboweb-ai5.2) ---------------------------------------------
+  // Same-session HTTP issued from inside the page, so the request carries the
+  // page's origin and cookies. Everything here is fixed logic driven by data
+  // params (url, method, headers, form pairs…); nothing the server sends is ever
+  // evaluated. Replaces the execute_js `fetch(…, {credentials:'include'})`
+  // snippets (private quote endpoints, datasheet downloads, page-walk parsing).
+  const PAGE_FETCH_DEFAULT_MAX_BYTES = 1048576;      // 1 MB
+  const PAGE_FETCH_HARD_MAX_BYTES = 52428800;        // 50 MB
+  const PAGE_FETCH_DEFAULT_TIMEOUT_MS = 30000;
+  const PAGE_FETCH_SELECT_LIMIT = 50;
+
+  // Firefox: content.fetch() runs as the page (its origin, cookies and CSP);
+  // the content-script global fetch would carry the extension's principal.
+  // Chrome has no `content`, and its content-script fetch already acts as the page.
+  function pageFetchFn() {
+    try {
+      if (typeof content !== 'undefined' && content && typeof content.fetch === 'function') {
+        return { fn: (u, init) => content.fetch(u, init), pageCompartment: true };
+      }
+    } catch { /* not Firefox */ }
+    return { fn: (u, init) => fetch(u, init), pageCompartment: false };
+  }
+
+  // Name/value pairs a form would submit, mirroring jQuery's $.serialize():
+  // named, enabled, successful controls; checked boxes/radios only; every
+  // selected option of a multi-select; no files and no buttons. A non-<form>
+  // container (SPAs often skip <form>) is walked the same way.
+  function serializeFormPairs(el) {
+    const pairs = [];
+    if (el.tagName === 'FORM') {
+      for (const [k, v] of new FormData(el)) if (typeof v === 'string') pairs.push([k, v]);
+      return pairs;
+    }
+    for (const f of el.querySelectorAll('input, select, textarea')) {
+      if (!f.name || f.disabled) continue;
+      const type = (f.type || '').toLowerCase();
+      if (['file', 'submit', 'button', 'reset', 'image'].includes(type)) continue;
+      if ((type === 'checkbox' || type === 'radio') && !f.checked) continue;
+      if (f.tagName === 'SELECT') {
+        for (const o of f.selectedOptions) pairs.push([f.name, o.value]);
+        continue;
+      }
+      pairs.push([f.name, (type === 'checkbox' || type === 'radio') ? (f.value || 'on') : f.value]);
+    }
+    return pairs;
+  }
+
+  // Apply {name: value | [values] | null} overrides in place: null deletes the
+  // field, anything else replaces every pair of that name at the position of
+  // its first occurrence (or appends a new field).
+  function applyFormOverrides(pairs, overrides) {
+    if (!overrides || typeof overrides !== 'object') return pairs;
+    let out = pairs;
+    for (const [name, value] of Object.entries(overrides)) {
+      const at = out.findIndex(([k]) => k === name);
+      out = out.filter(([k]) => k !== name);
+      if (value === null || value === undefined) continue;
+      const add = (Array.isArray(value) ? value : [value]).map(v => [name, String(v)]);
+      out.splice(at < 0 ? out.length : at, 0, ...add);
+    }
+    return out;
+  }
+
+  function encodePairs(pairs) {
+    return pairs.map(([k, v]) => encodeURIComponent(k) + '=' + encodeURIComponent(v)).join('&').replace(/%20/g, '+');
+  }
+
+  function bytesToBase64(bytes) {
+    let s = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    }
+    return btoa(s);
+  }
+
+  // Read at most maxBytes of the body, streaming so a 2 GB download is not
+  // buffered just to be cut. Returns { bytes, truncated }.
+  async function readCapped(res, maxBytes) {
+    if (res.body && typeof res.body.getReader === 'function') {
+      const reader = res.body.getReader();
+      const chunks = [];
+      let total = 0, truncated = false;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const room = maxBytes - total;
+        if (value.length > room) {
+          if (room > 0) { chunks.push(value.subarray(0, room)); total += room; }
+          truncated = true;
+          try { await reader.cancel(); } catch { /* already closed */ }
+          break;
+        }
+        chunks.push(value);
+        total += value.length;
+      }
+      const bytes = new Uint8Array(total);
+      let o = 0;
+      for (const c of chunks) { bytes.set(c, o); o += c.length; }
+      return { bytes, truncated };
+    }
+    const all = new Uint8Array(await res.arrayBuffer());
+    return all.length > maxBytes
+      ? { bytes: all.subarray(0, maxBytes), truncated: true }
+      : { bytes: all, truncated: false };
+  }
+
+  function decodeText(bytes, contentType) {
+    const m = /charset=([^;]+)/i.exec(contentType || '');
+    try { return new TextDecoder(m ? m[1].trim().replace(/"/g, '') : 'utf-8').decode(bytes); }
+    catch { return new TextDecoder('utf-8').decode(bytes); }
+  }
+
+  // Parse an HTML response and return the matches of select.selector — the
+  // DOMParser pagination walk without the agent writing one.
+  function selectFromHTML(html, baseUrl, { selector, attrs, limit = PAGE_FETCH_SELECT_LIMIT } = {}) {
+    if (!selector) throw new Error('select.selector is required');
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    const els = doc.querySelectorAll(selector);
+    const want = Array.isArray(attrs) && attrs.length ? attrs : null;
+    const urlAttrs = new Set(['href', 'src', 'action', 'poster', 'data-src']);
+    const items = [];
+    for (const el of els) {
+      if (items.length >= limit) break;
+      const a = {};
+      const names = want || Array.from(el.attributes, x => x.name);
+      for (const n of names) {
+        const v = el.getAttribute(n);
+        if (v == null) continue;
+        let val = v;
+        if (urlAttrs.has(n)) { try { val = new URL(v, baseUrl).href; } catch { /* keep raw */ } }
+        a[n] = val.substring(0, 500);
+      }
+      items.push({
+        tag: el.tagName.toLowerCase(),
+        text: (el.textContent || '').replace(/\s+/g, ' ').trim().substring(0, 300),
+        attrs: a,
+      });
+    }
+    return { count: els.length, items };
+  }
+
+  async function pageFetchOne(p) {
+    const sources = ['body', 'form', 'formFrom'].filter(k => p[k] !== undefined && p[k] !== null);
+    if (sources.length > 1) throw new Error('give only one of body, form, formFrom (got ' + sources.join(', ') + ')');
+
+    let url = p.url;
+    let pairs = null;
+    if (p.formFrom) {
+      const { root } = frameCtx(p.frame);
+      const sel = p.formFrom.selector || 'form';
+      const formEl = root.querySelector(sel);
+      if (!formEl) throw new Error('formFrom: no element matches ' + JSON.stringify(sel));
+      pairs = applyFormOverrides(serializeFormPairs(formEl), p.formFrom.overrides);
+      if (!url && formEl.tagName === 'FORM') url = formEl.getAttribute('action') || location.href;
+    } else if (p.form) {
+      pairs = applyFormOverrides([], p.form);
+    }
+    if (!url) throw new Error('url is required');
+    const target = new URL(url, location.href);
+    const method = String(p.method || (sources.length ? 'POST' : 'GET')).toUpperCase();
+    const bodyless = method === 'GET' || method === 'HEAD';
+
+    const headers = {};
+    for (const [k, v] of Object.entries(p.headers || {})) headers[k] = String(v);
+    const hasHeader = (n) => Object.keys(headers).some(k => k.toLowerCase() === n);
+    let body;
+    if (pairs) {
+      if (bodyless) {
+        for (const [k, v] of pairs) target.searchParams.append(k, v);
+      } else {
+        body = encodePairs(pairs);
+        if (!hasHeader('content-type')) headers['Content-Type'] = 'application/x-www-form-urlencoded; charset=UTF-8';
+      }
+    } else if (p.body !== undefined && p.body !== null) {
+      if (bodyless) throw new Error(method + ' requests cannot carry a body; use form (query string) or another method');
+      body = String(p.body);
+    }
+
+    const responseType = p.responseType || 'text';
+    const maxBytes = Math.min(Math.max(1, Number(p.maxBytes) || PAGE_FETCH_DEFAULT_MAX_BYTES), PAGE_FETCH_HARD_MAX_BYTES);
+    const timeoutMs = Math.max(1, Number(p.timeoutMs) || PAGE_FETCH_DEFAULT_TIMEOUT_MS);
+
+    const { fn, pageCompartment } = pageFetchFn();
+    let init = { method, headers, credentials: p.credentials || 'include', redirect: 'follow' };
+    if (body !== undefined) init.body = body;
+    // Firefox: hand the page's fetch a page-compartment copy of init, or it
+    // cannot read the content script's object. AbortSignal does not clone, so
+    // the timeout below is enforced by a race there instead.
+    let controller = null;
+    if (pageCompartment && typeof cloneInto === 'function') {
+      init = cloneInto(init, window);
+    } else if (typeof AbortController === 'function') {
+      controller = new AbortController();
+      init.signal = controller.signal;
+    }
+    let timer;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        try { controller && controller.abort(); } catch { /* ignore */ }
+        reject(new Error('page_fetch timed out after ' + timeoutMs + 'ms: ' + target.href));
+      }, timeoutMs);
+    });
+
+    let res;
+    try {
+      try {
+        res = await Promise.race([fn(target.href, init), timeout]);
+      } catch (e) {
+        if (/timed out/.test(e.message)) throw e;
+        const cross = target.origin !== location.origin;
+        throw new Error('page_fetch ' + method + ' ' + target.href + ' failed: ' + e.message +
+          (cross ? ' — a cross-origin request needs the server to allow origin ' + location.origin +
+            ' (CORS); with credentials:"include" a wildcard Access-Control-Allow-Origin is refused, so try credentials:"omit"' : ''));
+      }
+
+      const respHeaders = {};
+      res.headers.forEach((v, k) => { respHeaders[k] = v; });
+      const contentType = res.headers.get('content-type') || '';
+      const out = {
+        url: res.url || target.href,
+        status: res.status,
+        statusText: res.statusText,
+        ok: res.ok,
+        redirected: !!res.redirected,
+        contentType,
+        headers: respHeaders,
+      };
+      if (responseType === 'headers' || method === 'HEAD') {
+        try { res.body && res.body.cancel && await res.body.cancel(); } catch { /* ignore */ }
+        return out;
+      }
+      const { bytes, truncated } = await Promise.race([readCapped(res, maxBytes), timeout]);
+      out.size = bytes.length;
+      out.truncated = truncated;
+      if (p.select) {
+        Object.assign(out, { selected: selectFromHTML(decodeText(bytes, contentType), out.url, p.select) });
+      } else if (responseType === 'base64') {
+        out.base64 = bytesToBase64(bytes);
+      } else if (responseType === 'json') {
+        const text = decodeText(bytes, contentType);
+        try { out.json = JSON.parse(text); }
+        catch (e) { out.jsonError = e.message; out.body = text.substring(0, 2000); }
+      } else {
+        out.body = decodeText(bytes, contentType);
+      }
+      return out;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // Batch mode: `requests` items inherit every top-level field they do not
+  // set themselves. delayMs staggers request starts (polite sweeps);
+  // concurrency caps how many are in flight. One failure never aborts the rest.
+  async function pageFetch(params = {}) {
+    if (!Array.isArray(params.requests)) return pageFetchOne(params);
+    const { requests, delayMs = 0, concurrency = 1, ...defaults } = params;
+    const results = new Array(requests.length);
+    let next = 0;
+    let lastStart = 0;
+    const worker = async () => {
+      while (next < requests.length) {
+        const i = next++;
+        if (delayMs > 0 && i > 0) {
+          const wait = lastStart + delayMs - Date.now();
+          lastStart = Date.now() + Math.max(0, wait);
+          if (wait > 0) await new Promise(r => setTimeout(r, wait));
+        } else {
+          lastStart = Date.now();
+        }
+        try {
+          results[i] = { index: i, ...(await pageFetchOne({ ...defaults, ...requests[i] })) };
+        } catch (e) {
+          results[i] = { index: i, error: e.message };
+        }
+      }
+    };
+    const n = Math.max(1, Math.min(Number(concurrency) || 1, requests.length || 1));
+    await Promise.all(Array.from({ length: n }, worker));
+    return { count: requests.length, failed: results.filter(r => r && r.error).length, results };
+  }
+
+  // --- wait_for condition check (turboweb-ai5.5) -------------------------------
+  // One instantaneous evaluation of the wait_for conditions on this document.
+  // The background owns the poll loop (it survives navigations, which tear
+  // this script down) and calls this every pollMs. Permanent errors (a bad
+  // selector or regex) come back as `invalid` so the loop can stop at once.
+  const WAIT_READY_ORDER = { loading: 0, interactive: 1, complete: 2 };
+  let waitNetObserver = null;
+  let waitNetLastEnd = 0;
+
+  // "/pat/flags" or a bare pattern → RegExp. Throws on a bad pattern.
+  function parseWaitRegex(s) {
+    const m = /^\/(.*)\/([dgimsuvy]*)$/s.exec(s);
+    return m ? new RegExp(m[1], m[2]) : new RegExp(s);
+  }
+
+  function waitShown(el) {
+    if (typeof el.checkVisibility === 'function') {
+      return el.checkVisibility({ checkVisibilityCSS: true });
+    }
+    const r = el.getBoundingClientRect();
+    if (r.width === 0 && r.height === 0) return false;
+    const cs = getComputedStyle(el);
+    return cs.display !== 'none' && cs.visibility !== 'hidden';
+  }
+
+  // Epoch ms when the last resource (fetch, XHR, image, script…) finished
+  // loading. Resource Timing only reports finished requests, so a request
+  // still in flight is invisible here; pair networkIdleMs with a selector or
+  // text condition for the result you expect.
+  function waitLastNetworkEpoch() {
+    if (!waitNetObserver && typeof PerformanceObserver === 'function') {
+      try {
+        waitNetObserver = new PerformanceObserver((list) => {
+          for (const e of list.getEntries()) waitNetLastEnd = Math.max(waitNetLastEnd, e.responseEnd || 0);
+        });
+        // buffered:true replays entries the page's full timing buffer dropped.
+        waitNetObserver.observe({ type: 'resource', buffered: true });
+      } catch { waitNetObserver = null; }
+    }
+    let last = waitNetLastEnd;
+    for (const e of performance.getEntriesByType('resource')) last = Math.max(last, e.responseEnd || 0);
+    const nav = performance.getEntriesByType('navigation')[0];
+    if (nav) last = Math.max(last, nav.loadEventEnd || nav.responseEnd || 0);
+    return (performance.timeOrigin || 0) + last;
+  }
+
+  function waitCheck({ selector, state, text, textRegex, readyState, networkIdleMs, since, frame } = {}) {
+    let root;
+    try { ({ root } = frameCtx(frame)); }
+    catch (e) { return { met: false, pending: e.message }; }
+
+    let re = null;
+    if (textRegex) {
+      try { re = parseWaitRegex(textRegex); }
+      catch (e) { return { invalid: 'textRegex: ' + e.message }; }
+    }
+    const hasText = re || (text !== undefined && text !== null && text !== '');
+    const textOf = (el) => (el.innerText ?? el.textContent ?? '');
+    const textMatches = (s) => (re ? re.test(s) : s.includes(text));
+
+    const out = { met: true };
+
+    if (selector) {
+      let candidates;
+      try { candidates = Array.from(root.querySelectorAll(selector)); }
+      catch (e) { return { invalid: 'selector: ' + e.message }; }
+      if (hasText) candidates = candidates.filter(el => textMatches(textOf(el)));
+      const want = state || 'visible';
+      const shown = candidates.filter(waitShown);
+      let met;
+      switch (want) {
+        case 'attached': met = candidates.length > 0; break;
+        case 'detached': met = candidates.length === 0; break;
+        case 'visible': met = shown.length > 0; break;
+        case 'hidden': met = shown.length === 0; break;
+        default: return { invalid: 'state must be attached, detached, visible or hidden' };
+      }
+      out.selector = { state: want, count: candidates.length, visible: shown.length, met };
+      const el = shown[0] || candidates[0];
+      if (el && met && want !== 'detached' && want !== 'hidden') {
+        const r = el.getBoundingClientRect();
+        const off = (_injectedFrame && _injectedFrame.offset) || { x: 0, y: 0 };
+        out.element = {
+          tag: el.tagName.toLowerCase(), selector: sel(el),
+          text: textOf(el).replace(/\s+/g, ' ').trim().substring(0, 200),
+          x: Math.round(r.x + off.x), y: Math.round(r.y + off.y), w: Math.round(r.width), h: Math.round(r.height),
+        };
+      }
+      out.met = out.met && met;
+    } else if (hasText) {
+      const body = root.body || root.documentElement;
+      const met = !!body && textMatches(textOf(body));
+      out.text = { met };
+      out.met = out.met && met;
+    }
+
+    if (readyState) {
+      if (!(readyState in WAIT_READY_ORDER)) return { invalid: 'readyState must be loading, interactive or complete' };
+      const current = root.readyState;
+      const met = WAIT_READY_ORDER[current] >= WAIT_READY_ORDER[readyState];
+      out.readyState = { current, met };
+      out.met = out.met && met;
+    }
+
+    if (networkIdleMs !== undefined && networkIdleMs !== null) {
+      // Idle time counts from the later of the last finished request and the
+      // start of the wait, so a request the agent just triggered (and which
+      // has not finished yet) cannot be skipped by an idle period before it.
+      const now = (performance.timeOrigin || 0) + performance.now();
+      const from = Math.max(waitLastNetworkEpoch(), Number(since) || 0);
+      const idleFor = Math.max(0, Math.round(now - from));
+      const met = idleFor >= networkIdleMs;
+      out.network = { idleForMs: idleFor, met };
+      out.met = out.met && met;
+    }
+    return out;
+  }
+
   // --- Cross-origin frame probe ack ---
   // When our parent frame's content script posts a nonce into us (during
   // selector→frameId resolution), ack to the background, which reads our
@@ -3387,7 +4947,9 @@
       list_frames: () => listFrames(),
       navigate_frame: (p) => navigateFrame(p),
       inspect_form: (p) => inspectForm(p),
-      page_capabilities: () => pageCapabilities(),
+      read_form: (p) => readForm(p),
+      extract_table: (p) => extractTable(p),
+      page_capabilities: (p) => pageCapabilities(p),
       click: (p) => clickElement(p),
       prepare_for_user_click: (p) => prepareForUserClick(p),
       type_text: (p) => typeText(p),
@@ -3403,6 +4965,8 @@
       dom_mutations_mark: () => domMutationsMark(),
       dom_mutations_since: (p) => domMutationsSince(p),
       screenshot_diff_meta: (p) => screenshotDiffMeta(p),
+      page_fetch: (p) => pageFetch(p),
+      wait_check: (p) => waitCheck(p),
     };
 
     const handler = handlers[msg.action];

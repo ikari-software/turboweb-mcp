@@ -67,6 +67,9 @@ toast. Bypassing them with execute_js leaves the user blind.
 - execute_js is only correct for: reading window globals, computing state,
   batch DOM transforms with no per-step user-visible meaning, or inside a
   custom_tool you've already registered with the user.
+- Loading a URL → open_tab (new tab, optionally active:false) or navigate
+  (same tab), never window.open / location.href in execute_js. To show a
+  tab to the user, wake_tab with bringToFront:true.
 
 # Selector vs coords
 
@@ -136,6 +139,18 @@ toast. Bypassing them with execute_js leaves the user blind.
   single agent driving multiple browsers. When you take a tabId-aware
   action, the on-page overlay tints with this agent's hue so the user can
   tell which agent did what.
+
+# Native dialogs (alert / confirm / prompt / beforeunload)
+
+- An open dialog freezes its tab: every call to it fails at once with an
+  error naming the dialog. Answer with handle_dialogs {respond:"accept"|
+  "dismiss"} (promptText for a prompt), or set a mode for later ones.
+- A dialog the human raised is theirs: don't answer it unless your task
+  needs the tab now. Unanswered, it is dismissed after autoDismissMs.
+- Firefox/Zen: connect_bidi gives full dialog handling — dialogs stay
+  native and on screen (beforeunload and reload-time ones included) and
+  you are told about them. Without it, the extension answers dialogs only
+  while your own call to the tab runs, and records them as deferred.
 
 # When the user is watching
 

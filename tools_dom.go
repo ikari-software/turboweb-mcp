@@ -57,9 +57,16 @@ func registerDomTools(s *server.MCPServer) {
 	// --- extract_text ---
 	addTool(s,
 		mcp.NewTool("extract_text",
-			mcp.WithDescription("Fast DOM-based OCR: extract ALL visible text on the page with spatial positions (x, y, width, height). Instant — no image processing needed. Supports scoping by CSS selector or viewport region. Add `question` to get a concise Haiku-processed answer instead of raw data."),
+			mcp.WithDescription("Fast DOM-based OCR: extract ALL visible text on the page with spatial positions (x, y, width, height). Instant — no image processing needed. Supports scoping by CSS selector or viewport region. "+
+				"format:\"text\" returns the text as ONE plain string with line breaks kept (cheaper than blocks when you just need to read), paged with offset/maxChars: "+
+				"when truncated, call again with offset=nextOffset. includeHidden also reads text that is not rendered (collapsed tabs, closed accordions). "+
+				"Add `question` to get a concise Haiku-processed answer instead of raw data."),
 			tabIDParam(),
 			mcp.WithString("selector", mcp.Description("CSS selector to scope extraction to a subtree")),
+			mcp.WithString("format", mcp.Description("\"blocks\" (default): positioned text blocks. \"text\": one plain-text string with line breaks kept"), mcp.Enum("blocks", "text")),
+			mcp.WithBoolean("includeHidden", mcp.Description("Include text that is not rendered (display:none, collapsed tabs). Default false. Hidden blocks are flagged hidden:true")),
+			mcp.WithNumber("maxChars", mcp.Description("format \"text\" only: max characters to return (default 20000, max 500000)")),
+			mcp.WithNumber("offset", mcp.Description("Paging: skip this many characters (format \"text\") or blocks (format \"blocks\"). Use the nextOffset from a truncated result")),
 			mcp.WithObject("region",
 				mcp.Description("Only return text within this viewport rectangle {rx, ry, rw, rh}"),
 				mcp.Properties(map[string]any{
@@ -79,11 +86,19 @@ func registerDomTools(s *server.MCPServer) {
 	// --- find_text ---
 	addTool(s,
 		mcp.NewTool("find_text",
-			mcp.WithDescription("Search for visible text on the page (like Cmd+F). Returns matching elements with positions, text content, and CSS selectors. Add `question` for Haiku-processed answer."),
-			mcp.WithString("query", mcp.Required(), mcp.Description("Text to search for")),
+			mcp.WithDescription("Search for visible text on the page (like Cmd+F). Returns matching elements with positions, text content, and CSS selectors. "+
+				"regex:true treats query as a JavaScript regular expression. context:N (characters) or contextLines:N instead searches the whole text of the page "+
+				"(or of `selector`) and returns each hit with the text around it — use this to read the value next to a label, e.g. query \"Stock:\" with contextLines 2. "+
+				"includeHidden also searches text that is not rendered. Add `question` for Haiku-processed answer."),
+			mcp.WithString("query", mcp.Required(), mcp.Description("Text to search for (a regular expression when regex is true)")),
 			tabIDParam(),
 			mcp.WithNumber("max", mcp.Description("Max results (default 20)")),
 			mcp.WithBoolean("caseSensitive", mcp.Description("Case sensitive search (default false)")),
+			mcp.WithBoolean("regex", mcp.Description("Treat query as a JavaScript regular expression source, e.g. \"lead time|stock\" (default false)")),
+			mcp.WithString("selector", mcp.Description("CSS selector to limit the search to a subtree")),
+			mcp.WithBoolean("includeHidden", mcp.Description("Also match text that is not rendered (display:none, collapsed tabs). Default false. Hidden matches are flagged hidden:true")),
+			mcp.WithNumber("context", mcp.Description("Return N characters of surrounding text around each hit (max 5000). Switches to whole-text search: results come back as hits[{index, match, context}]")),
+			mcp.WithNumber("contextLines", mcp.Description("Return N lines before and after each matching line (max 50). Switches to whole-text search: results come back as hits[{line, match, context}]")),
 			mcp.WithString("question", mcp.Description("If provided, Haiku preprocesses the results and returns a concise answer")),
 			frameOpt(),
 		),
@@ -151,8 +166,16 @@ func registerDomTools(s *server.MCPServer) {
 			mcp.WithDescription("Capture the page's full rendered DOM from the user's real browser session "+
 				"(logged-in, past bot challenges) to a local .html file and return its path; the HTML itself "+
 				"is not returned. Scrolls first so lazy content loads, keeps live form values (never passwords), "+
-				"turns canvases into images. Hand the path to an archiver such as ffsync-mcp page_archive_file."),
+				"turns canvases into images. Hand the path to an archiver such as ffsync-mcp page_archive_file. "+
+				"With inlineResources the file is self-contained: stylesheets (and their @import), CSS url() "+
+				"images and fonts, <img> current sources and icons are fetched with the page's session and "+
+				"inlined as data: URIs, within per-file and total byte caps; the result's `resources` counts "+
+				"what was inlined, skipped (over a cap) and failed."),
 			mcp.WithBoolean("scroll", mcp.Description("Scroll through the page first to trigger lazy loading (default true)")),
+			mcp.WithBoolean("inlineResources", mcp.Description("Inline stylesheets, images and fonts as data: URIs so the file renders offline (default false)")),
+			mcp.WithBoolean("stripScripts", mcp.Description("Remove <script> elements and script preloads from the capture (default false)")),
+			mcp.WithNumber("maxResourceBytes", mcp.Description("With inlineResources: skip any single file larger than this (default 5 MB)")),
+			mcp.WithNumber("maxTotalBytes", mcp.Description("With inlineResources: stop inlining once this many bytes are inlined (default 25 MB, max 40 MB)")),
 			mcp.WithString("path", mcp.Description("Output file (default: a new file under the system temp dir)")),
 			tabIDParam(),
 		),
@@ -171,24 +194,32 @@ func registerDomTools(s *server.MCPServer) {
 
 	// --- query_elements ---
 	addTool(s,
-		mcp.NewTool("query_elements",
-			mcp.WithDescription("Query elements by CSS selector. Returns matching elements with positions, text, and attributes."),
-			mcp.WithString("selector", mcp.Required(), mcp.Description("CSS selector")),
+		withTargeting(queryTargeting, mcp.NewTool("query_elements",
+			mcp.WithDescription("Query elements by CSS selector and/or text. Returns matching elements with positions, text, and attributes. "+
+				"text/textRegex filter by the element's text (links and buttons by their label, e.g. textRegex \"/pinout|FG484/i\"), "+
+				"within limits the search to the row or card containing some text, nth returns just one match."),
+			mcp.WithString("selector", mcp.Description("CSS selector. Optional when text/textRegex/within is given.")),
 			mcp.WithNumber("limit", mcp.Description("Max elements to return (default 50)")),
 			tabIDParam(),
 			frameOpt(),
-		),
+		)),
 		handleQueryElements,
 	)
 
 	// --- page_capabilities ---
 	addTool(s,
 		mcp.NewTool("page_capabilities",
-			mcp.WithDescription("Probe what the current page supports before automating it. Returns "+
-				"cdp_available (whether cdp_* tools work), csp_allows_eval (whether execute_js works "+
-				"— strict CSPs block it), framework (react/vue/svelte/angular/unknown), monaco_present, "+
-				"iframes_count, and shadow_roots_count. Call this first when a page fights automation."),
+			mcp.WithDescription("Probe the page's status and what it supports, in one call. Returns "+
+				"url, title, readyState, contentType, visibilityState, hasFocus and bodyTextLength "+
+				"(use it to check where a tab is and whether it has loaded); cdp_available (whether "+
+				"cdp_* tools work), csp_allows_eval (whether execute_js works — strict CSPs block it), "+
+				"framework (react/vue/svelte/angular/unknown), monaco_present, iframes_count plus "+
+				"iframes[{selector, src, name}], shadow_roots_count, meta_http_equiv[], and layout "+
+				"{clientWidth, clientHeight, scrollWidth, scrollHeight, scrollX, scrollY, overflowX, "+
+				"offenders[]} where offenders are up to 5 elements sticking out past the right edge. "+
+				"Pass textHead to also get the first N characters of the page's visible text."),
 			tabIDParam(),
+			mcp.WithNumber("textHead", mcp.Description("Also return the first N characters of the page's visible text as textHead (default 0 = omit, max 20000)")),
 		),
 		handlePageCapabilities,
 	)
@@ -370,14 +401,19 @@ func handleCapturePage(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToo
 			params[k] = v
 		}
 	}
-	raw, err := send("capture_page", params, 120000)
+	timeout := 120000
+	if toBool(args["inlineResources"]) {
+		timeout = 240000 // fetching every subresource can take a while
+	}
+	raw, err := send("capture_page", params, timeout)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 	var page struct {
-		URL   string `json:"url"`
-		Title string `json:"title"`
-		HTML  string `json:"html"`
+		URL       string          `json:"url"`
+		Title     string          `json:"title"`
+		HTML      string          `json:"html"`
+		Resources json.RawMessage `json:"resources"`
 	}
 	if err := json.Unmarshal(raw, &page); err != nil || page.HTML == "" {
 		return mcp.NewToolResultError("capture_page: extension returned no DOM"), nil
@@ -393,7 +429,11 @@ func handleCapturePage(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToo
 	if err := os.WriteFile(path, []byte(page.HTML), 0o600); err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
-	out, _ := json.Marshal(map[string]any{"path": path, "url": page.URL, "title": page.Title, "bytes": len(page.HTML)})
+	result := map[string]any{"path": path, "url": page.URL, "title": page.Title, "bytes": len(page.HTML)}
+	if len(page.Resources) > 0 && string(page.Resources) != "null" {
+		result["resources"] = page.Resources
+	}
+	out, _ := json.Marshal(result)
 	return mcp.NewToolResultText(string(out)), nil
 }
 

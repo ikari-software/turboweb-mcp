@@ -114,7 +114,7 @@ function summariseResult(action, result) {
     if (action === 'list_tabs' && Array.isArray(result)) return `${result.length} tabs`;
     if (action === 'find_text') return `${result.found ?? result.results?.length ?? 0} matches`;
     if (action === 'get_interactive_map') return `${result.elements?.length ?? 0} elements`;
-    if (action === 'extract_text') return `${result.count ?? 0} blocks`;
+    if (action === 'extract_text') return result.format === 'text' ? `${result.length ?? 0} chars` : `${result.count ?? 0} blocks`;
     if (action === 'click') return result.clicked || 'clicked';
     if (action === 'type_text') return `typed ${result.typed ?? 0} chars`;
     if (action === 'scroll') return `scroll ${result.scrollX ?? 0},${result.scrollY ?? 0}`;
@@ -308,6 +308,7 @@ function connect() {
     try { installType = (await chrome.management?.getSelf?.())?.installType || ''; } catch (_) {}
     const version = chrome.runtime.getManifest?.()?.version || '';
     try { ws.send(JSON.stringify({ type: 'hello', ua: _helloUA, instance, version, installType })); } catch (_) {}
+    resendDialogsToDaemon();
   };
 
   ws.onmessage = async (event) => {
@@ -818,7 +819,7 @@ async function explainError(e, params, action) {
   }
   if (tab.discarded) {
     return hint('this tab is unloaded (the browser discarded it, or has not loaded it since startup), so there is no page to act on. ' +
-      'Call wake_tab with this tabId, then retry the same call. wake_tab does not bring the tab forward.');
+      'Call wake_tab with this tabId, then retry the same call. wake_tab does not bring the tab forward unless you pass bringToFront:true.');
   }
   if (UNSCRIPTABLE_URL.test(tab.url || '')) {
     return hint(`this tab shows ${tab.url}, a browser-internal page that no extension can read or drive. ` +
@@ -995,10 +996,17 @@ async function tabGroupsById() {
 // unload idle tabs, and tabs restored at startup are not loaded until first
 // shown; either way the tab has no document, so every page command fails on
 // it. Reloading loads it in place: focus and window order are left alone.
-async function wakeTab(tabId, timeoutMs) {
+// With bringToFront it also activates the tab and focuses its window (the user
+// sees it change); showing a tab also starts loading it, so do that first.
+async function wakeTab(tabId, timeoutMs, bringToFront = false) {
   const deadline = Date.now() + (timeoutMs || WAKE_TAB_TIMEOUT_MS);
   let tab = await chrome.tabs.get(tabId);
   const wasDiscarded = !!tab.discarded;
+  if (bringToFront) {
+    await chrome.tabs.update(tabId, { active: true });
+    if (tab.windowId != null) await chrome.windows.update(tab.windowId, { focused: true });
+    tab = await chrome.tabs.get(tabId);
+  }
   if (wasDiscarded) {
     await chrome.tabs.reload(tabId);
     const nudgeAt = Date.now() + WAKE_TAB_NUDGE_MS;
@@ -1019,6 +1027,7 @@ async function wakeTab(tabId, timeoutMs) {
     tab = await chrome.tabs.get(tabId);
   }
   const info = { ...tabInfo(tab), wasDiscarded, loaded: !tab.discarded && tab.status === 'complete' };
+  if (bringToFront) info.broughtToFront = true;
   // Loaded is not the same as scriptable: browser pages, the add-on store and
   // PDF viewers load fine but refuse content scripts.
   info.interactive = false;
@@ -1077,6 +1086,7 @@ async function ensureContentScript(tabId) {
 const FRAME_LOCAL_ACTIONS = new Set([
   'extract_text', 'find_text', 'inspect', 'get_interactive_map', 'query_elements',
   'click', 'type_text', 'fill_input', 'scroll', 'scroll_into_view', 'get_html', 'get_page_structure',
+  'read_form', 'extract_table', 'page_fetch', 'wait_check', 'drag_drop_file',
 ]);
 
 // Actions that legitimately receive a `frame` param but resolve it themselves in
@@ -1096,6 +1106,38 @@ chrome.runtime.onMessage.addListener((msg, sender) => {
     resolve(sender.frameId);
   }
   // No response needed; other listeners (the action dispatch) handle their own.
+});
+
+// capture_page inlineResources: a content script asks the background to fetch
+// a cross-origin subresource that the page's CORS rules refused it. Only http(s)
+// GETs, only from this extension's own content scripts in a tab, and capped at
+// maxBytes (the content script's per-file cap, hard-limited here too). The
+// response is base64 because runtime messaging is JSON in Chrome.
+const CAPTURE_FETCH_HARD_MAX = 40 * 1024 * 1024;
+
+async function captureFetch(url, maxBytes) {
+  let u;
+  try { u = new URL(url); } catch { throw new Error('bad url'); }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error('only http(s) URLs');
+  const cap = Math.max(1, Math.min(Number(maxBytes) || CAPTURE_FETCH_HARD_MAX, CAPTURE_FETCH_HARD_MAX));
+  const resp = await fetch(u.href, { credentials: 'include' });
+  if (!resp.ok) throw new Error('HTTP ' + resp.status);
+  const len = Number(resp.headers?.get?.('content-length')) || 0;
+  if (len > cap) return { tooLarge: true, size: len };
+  const buf = await resp.arrayBuffer();
+  if (buf.byteLength > cap) return { tooLarge: true, size: buf.byteLength };
+  return { b64: arrayBufferToBase64(buf), contentType: resp.headers?.get?.('content-type') || '', size: buf.byteLength };
+}
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (!msg || msg.action !== '__capture_fetch') return false;
+  if (!sender?.tab || (sender.id && sender.id !== chrome.runtime.id)) {
+    sendResponse({ error: 'not allowed' });
+    return false;
+  }
+  captureFetch(msg.url, msg.maxBytes)
+    .then(sendResponse, (e) => sendResponse({ error: String(e?.message || e) }));
+  return true; // async response
 });
 
 // locateChildFrame asks the parent frame to find the <iframe> matching one
@@ -1593,27 +1635,69 @@ async function cdpScroll(tabId, x = 600, y = 400, deltaX = 0, deltaY = 600, sele
 // The selector may target the input directly or a wrapping label/button
 // that contains the input as a descendant — we auto-walk in that case.
 
-async function setInputFiles(tabId, selector, files) {
+async function setInputFiles(tabId, selector, files, frame, fallback) {
   if (!selector || typeof selector !== 'string') throw new Error('selector is required');
   if (!Array.isArray(files) || files.length === 0) throw new Error('files must be a non-empty array');
+  const framePath = typeof frame === 'string' ? frame.trim() : '';
+  const canFallback = !!(fallback && fallback.fileHostPort && Array.isArray(fallback.fileGrants) && fallback.fileGrants.length);
 
-  const tid = await ensureDebugger(tabId);
+  let tid;
+  try {
+    tid = await ensureDebugger(tabId);
+  } catch (e) {
+    // No chrome.debugger (Firefox/Zen without BiDi): attach the bytes through
+    // the content script instead, when the server sent file grants for that.
+    if (canFallback && /chrome\.debugger is not available/.test(String(e?.message || e))) {
+      return await setInputFilesViaContent(tabId, selector, framePath, files, fallback, 'chrome.debugger is not available in this browser');
+    }
+    throw e;
+  }
 
   // Resolve selector → file input element. We accept a wrapper (label,
   // button, container div) and walk to the nearest descendant
   // input[type=file]; this is how upload widgets are typically built.
+  // With a framePath, each ">"-separated hop is walked through
+  // contentDocument first. That reaches same-origin (same-process) frames,
+  // which is where CDP's top-target Runtime.evaluate can see; a cross-origin
+  // hop has no contentDocument and is reported with a marker so we can fall
+  // back to the content script running inside that frame.
+  // tagName (not instanceof) so an input from an iframe's realm still counts.
+  const segments = framePath ? framePath.split('>').map(s => s.trim()).filter(Boolean) : [];
   const expr = `(() => {
-    let el = document.querySelector(${JSON.stringify(selector)});
+    let doc = document;
+    for (const seg of ${JSON.stringify(segments)}) {
+      const f = doc.querySelector(seg);
+      if (!f) throw new Error('__tw_frame_missing:' + seg);
+      let d = null;
+      try { d = f.contentDocument; } catch (_) {}
+      if (!d) throw new Error('__tw_frame_xorigin:' + seg);
+      doc = d;
+    }
+    let el = doc.querySelector(${JSON.stringify(selector)});
     if (!el) return null;
-    if (!(el instanceof HTMLInputElement) || el.type !== 'file') {
+    if (!(el.tagName === 'INPUT' && el.type === 'file')) {
       const inner = el.querySelector && el.querySelector('input[type=file]');
       if (inner) el = inner;
     }
     return el;
   })()`;
   const evalRes = await cdpSend(tid, 'Runtime.evaluate', { expression: expr, returnByValue: false });
+  if (evalRes?.exceptionDetails) {
+    const desc = String(evalRes.exceptionDetails.exception?.description || evalRes.exceptionDetails.text || '');
+    const missing = desc.match(/__tw_frame_missing:([^\n]*)/);
+    if (missing) throw new Error(`frame "${missing[1]}" not found (framePath ${JSON.stringify(framePath)}); discover frames with list_frames`);
+    const xorigin = desc.match(/__tw_frame_xorigin:([^\n]*)/);
+    if (xorigin) {
+      if (canFallback) {
+        return await setInputFilesViaContent(tid, selector, framePath, files, fallback, `frame "${xorigin[1]}" is cross-origin, so CDP cannot reach it from the top document`);
+      }
+      throw new Error(`frame "${xorigin[1]}" is cross-origin and CDP cannot reach it from the top document; ` +
+        'retry with smaller files (the content-script fallback carries at most the server\'s byte cap), or use drag_drop_file with the same frame');
+    }
+    throw new Error(`set_input_files: could not resolve ${JSON.stringify(selector)}: ${desc.split('\n')[0]}`);
+  }
   if (!evalRes?.result?.objectId || evalRes.result.subtype === 'null') {
-    throw new Error(`No <input type=file> resolved from selector ${JSON.stringify(selector)}`);
+    throw new Error(`No <input type=file> resolved from selector ${JSON.stringify(selector)}` + (framePath ? ` in frame "${framePath}"` : ''));
   }
   const objectId = evalRes.result.objectId;
 
@@ -1633,12 +1717,90 @@ async function setInputFiles(tabId, selector, files) {
     }
 
     await cdpSend(tid, 'DOM.setFileInputFiles', { objectId, files });
-    return { attached: files.length, multiple: !!v.multiple, name: v.name };
+    const out = { attached: files.length, multiple: !!v.multiple, name: v.name };
+    if (framePath) out.frame = framePath;
+    return out;
   } finally {
     // Release the JS handle so the page can GC the reference. Errors
     // here are non-fatal (object may already be gone).
     cdpSend(tid, 'Runtime.releaseObject', { objectId }).catch(() => {});
   }
+}
+
+// setInputFilesViaContent is set_input_files' non-CDP path: the background
+// fetches the bytes from the loopback file host and hands them to the
+// content script of the target frame, which assigns input.files. The change
+// event is untrusted, so the result says which path ran.
+async function setInputFilesViaContent(tabId, selector, framePath, files, fallback, reason) {
+  const payload = await fetchFileGrants(fallback.fileHostPort, fallback.fileGrants);
+  const params = { selector, files: payload, inputOnly: true };
+  if (framePath) params.frame = framePath;
+  const r = await toContent(tabId, 'drag_drop_file', params);
+  const out = {
+    attached: payload.length,
+    method: 'content-script input.files',
+    name: r?.name ?? null,
+    multiple: !!r?.multiple,
+    note: `${reason}; attached through the extension instead (the change event is untrusted)`,
+  };
+  if (framePath) out.frame = framePath;
+  if (r?.warnings?.length) out.warnings = r.warnings;
+  return out;
+}
+
+// --- File bytes from the loopback file host ---
+// The background (not the page) fetches each single-use grant, so neither the
+// page's CSP nor its mixed-content / private-network rules can block it: an
+// HTTPS page can't reach http://127.0.0.1, but the extension can. The bytes go
+// to the content script as base64 (runtime messaging is JSON in Chrome).
+function arrayBufferToBase64(buf) {
+  const bytes = new Uint8Array(buf);
+  let binary = '';
+  const CHUNK = 0x8000;
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+  }
+  return btoa(binary);
+}
+
+async function fetchFileGrants(port, grants) {
+  if (!port) throw new Error('file host port missing');
+  if (!Array.isArray(grants) || grants.length === 0) throw new Error('no file grants to fetch');
+  const out = [];
+  for (const g of grants) {
+    const url = 'http://127.0.0.1:' + port + '/file/' + g.fileToken;
+    let resp;
+    try {
+      resp = await fetch(url);
+    } catch (e) {
+      throw new Error(`could not reach the loopback file host on 127.0.0.1:${port} (${e?.message || e})`);
+    }
+    if (!resp.ok) {
+      throw new Error(`file host returned HTTP ${resp.status} for ${g.fileName || 'file'}` +
+        (resp.status === 410 ? ' (file grant expired or already used — retry)' : ''));
+    }
+    const buf = await resp.arrayBuffer();
+    out.push({
+      name: g.fileName || 'file',
+      mimeType: g.mimeType || 'application/octet-stream',
+      size: buf.byteLength,
+      b64: arrayBufferToBase64(buf),
+    });
+  }
+  return out;
+}
+
+// dragDropFile (background half): fetch the granted bytes here, then route the
+// drop to the content script of the target frame. Accepts the multi-file
+// `fileGrants` array, or the single-file fields older servers send.
+async function dragDropFile(params) {
+  const grants = Array.isArray(params.fileGrants) && params.fileGrants.length
+    ? params.fileGrants
+    : [{ fileName: params.fileName, mimeType: params.mimeType, size: params.size, fileToken: params.fileToken }];
+  const files = await fetchFileGrants(params.fileHostPort, grants);
+  const fwd = { selector: params.selector, files };
+  if (params.frame) fwd.frame = params.frame;
+  return await toContent(params.tabId, 'drag_drop_file', fwd);
 }
 
 // --- File chooser interception (Page.setInterceptFileChooserDialog) ---
@@ -1928,6 +2090,512 @@ async function adaptScript(tabId, code, persist = false) {
   return results[0]?.result || { error: 'No result' };
 }
 
+// The shared element-targeting fields (turboweb-ai5.1) that click,
+// fill_input and query_elements forward to the content script's resolver.
+// Plain data — selectors, substrings and regex sources — never code.
+function targetingParams(params) {
+  return {
+    text: params.text, textRegex: params.textRegex,
+    visibleOnly: params.visibleOnly, nth: params.nth, within: params.within,
+  };
+}
+
+// --- handle_dialogs (turboweb-ai5.8, turboweb-ntb) ---------------------------
+// Native alert/confirm/prompt dialogs freeze the page's main thread, so any
+// call to that tab used to hang until it timed out, with no hint why. Dialogs
+// now announce themselves without the agent arming anything:
+//
+//   Observation is always on for every tab an agent works in (watchDialogs,
+//   started by dispatch). Two backends, picked per tab:
+//     cdp  — Chrome: Page.javascriptDialogOpening / javascriptDialogClosed.
+//            Sees every frame, page-load dialogs and beforeunload.
+//     page — no chrome.debugger (Firefox) or attach refused: dialogShimMain,
+//            a function bundled with the extension, runs in the page's MAIN
+//            world and wraps alert/confirm/prompt. It takes only data (mode,
+//            promptText, active) and never blocks: an unarmed dialog is
+//            logged and answered at once (alert acknowledged, confirm/prompt
+//            cancelled, marked deferred). It intercepts only while an agent
+//            call to the tab is in flight, plus DIALOG_SHIM_GRACE_MS after
+//            (turboweb-dak): outside that window the native functions are
+//            back, so a human's dialog opens natively and is theirs. It
+//            misses beforeunload and dialogs raised before it is (re)applied;
+//            the server's BiDi channel (bidi_dialogs.go) covers those.
+//   An unarmed (or mode off) cdp dialog stays open: it is recorded as the
+//   tab's pending dialog, pushed to the daemon, and every call to the tab —
+//   already in flight or new — fails at once with a message naming it.
+//   handle_dialogs answers it after the fact. If nobody does, it is dismissed
+//   after dialogAutoDismissMs so neither the page nor the agent stays stuck.
+//
+// Modes: accept (OK; prompts get promptText or their default), dismiss
+// (Cancel), record (log and close: alerts acknowledged, confirm/prompt
+// cancelled, beforeunload allowed), off (leave dialogs to the human; cdp
+// dialogs still block-and-report). Unset = "unarmed".
+const DIALOG_MODES = ['record', 'accept', 'dismiss', 'off'];
+const DIALOG_LOG_MAX = 200;
+const DIALOG_AUTO_DISMISS_DEFAULT_MS = 180000;
+const DIALOG_AUTO_DISMISS_MIN_MS = 5000;
+const DIALOG_AUTO_DISMISS_MAX_MS = 1800000;
+const DIALOG_WATCH_RETRY_MS = 10000;
+const DIALOG_ARM_TIMEOUT_MS = 3000;
+// Page backend: how long the shim keeps intercepting after the last agent
+// call to the tab ends (a dialog raised by a timer or fetch the call set off),
+// and how long a call waits for the shim to switch on.
+const DIALOG_SHIM_GRACE_MS = 2000;
+const DIALOG_SHIM_ENGAGE_TIMEOUT_MS = 1500;
+// Actions that never touch the page, so they stay usable while it is blocked.
+const DIALOG_EXEMPT_ACTIONS = new Set([
+  'handle_dialogs', 'list_tabs', 'open_tab', 'close_tabs', 'move_tabs', 'group_tabs',
+  'ungroup_tabs', 'approval_state', 'approve_agent',
+]);
+let dialogAutoDismissMs = DIALOG_AUTO_DISMISS_DEFAULT_MS;
+const dialogState = new Map();   // tabId → { mode, promptText, via, log, pending, … }
+const dialogWaiters = new Map(); // tabId → Set<reject> of calls in flight
+let dialogListenersInstalled = false;
+
+function dialogTab(tid) {
+  let st = dialogState.get(tid);
+  if (!st) {
+    st = {
+      mode: 'unarmed', promptText: null, via: null, log: [], pending: null, pendingTimer: null, watchTriedAt: 0,
+      inflight: 0, graceTimer: null, shimActive: false,
+    };
+    dialogState.set(tid, st);
+  }
+  return st;
+}
+
+// Page backend: the shim intercepts only while an agent call is in flight on
+// the tab or within the grace after it.
+function shimWanted(st) {
+  return st.inflight > 0 || st.graceTimer != null;
+}
+
+function dialogAccepts(mode, type) {
+  if (mode === 'accept') return true;
+  if (mode === 'dismiss') return false;
+  return type === 'alert' || type === 'beforeunload';
+}
+
+function pushDialog(st, entry) {
+  st.log.push(entry);
+  if (st.log.length > DIALOG_LOG_MAX) st.log.splice(0, st.log.length - DIALOG_LOG_MAX);
+}
+
+function describeDialog(d) {
+  const msg = String(d.message || '');
+  return `${d.type}(${JSON.stringify(msg.length > 200 ? msg.slice(0, 200) + '…' : msg)})`;
+}
+
+// The error every call to a blocked tab gets. "What to do:" makes
+// explainError pass it through without probing the (frozen) page.
+function dialogBlockedMessage(tid, d) {
+  const open = Math.max(0, Math.round((Date.now() - d.openedAt) / 1000));
+  const left = Math.max(0, Math.round((d.autoDismissAt - Date.now()) / 1000));
+  return `tab ${tid} is blocked by a native dialog: ${describeDialog(d)}, open ${open}s. ` +
+    'What to do: respond with handle_dialogs {respond:"accept"|"dismiss"} (add promptText for a prompt), ' +
+    'or set a mode such as {mode:"dismiss"} to answer it and later dialogs. ' +
+    `Unanswered, it is dismissed automatically in ${left}s.`;
+}
+
+function publicPending(d) {
+  if (!d) return null;
+  const { entry, ...rest } = d;
+  return rest;
+}
+
+// Tell the daemon, which refuses calls to a blocked tab before sending them.
+function pushDialogToDaemon(tid, d) {
+  try {
+    ws?.send(JSON.stringify({ type: 'dialog', tabId: tid, open: !!d, dialog: publicPending(d) || undefined }));
+  } catch { /* not connected: the extension-side check still applies */ }
+}
+
+// After a reconnect the daemon has forgotten; tell it again.
+function resendDialogsToDaemon() {
+  for (const [tid, st] of dialogState) if (st.pending) pushDialogToDaemon(tid, st.pending);
+}
+
+function rejectDialogWaiters(tid, err) {
+  const set = dialogWaiters.get(tid);
+  if (!set) return;
+  for (const reject of set) reject(err);
+  set.clear();
+}
+
+// Race a call against "a dialog opened on this tab", so a call that is
+// waiting on the frozen page fails at once instead of timing out.
+function raceDialog(tid, promise) {
+  let reject;
+  const blocked = new Promise((_, r) => { reject = r; });
+  let set = dialogWaiters.get(tid);
+  if (!set) dialogWaiters.set(tid, (set = new Set()));
+  set.add(reject);
+  promise.catch(() => { /* settled late, after the dialog error was returned */ });
+  return Promise.race([promise, blocked]).finally(() => set.delete(reject));
+}
+
+function clearPending(tid, st) {
+  if (!st.pending) return;
+  clearTimeout(st.pendingTimer);
+  st.pending = null;
+  st.pendingTimer = null;
+  pushDialogToDaemon(tid, null);
+}
+
+function answerDialog(tid, st, entry, accept, promptText, how) {
+  const args = { accept };
+  if (accept && entry.type === 'prompt') {
+    args.promptText = promptText ?? entry.defaultValue ?? '';
+    entry.response = args.promptText;
+  }
+  entry.handled = how || (accept ? 'accepted' : 'dismissed');
+  if (st.pending && st.pending.entry === entry) clearPending(tid, st);
+  return new Promise((resolve) => {
+    chrome.debugger.sendCommand({ tabId: tid }, 'Page.handleJavaScriptDialog', args, () => {
+      const err = chrome.runtime.lastError;
+      if (err) entry.handled = 'failed: ' + err.message;
+      resolve(!err);
+    });
+  });
+}
+
+function onDialogOpening(tid, params) {
+  const st = dialogTab(tid);
+  if (!st.via) st.via = 'cdp';
+  const entry = {
+    type: params.type, message: params.message || '', defaultValue: params.defaultPrompt || '',
+    url: params.url, ts: Date.now(), handled: 'pending',
+  };
+  pushDialog(st, entry);
+  if (st.mode === 'record' || st.mode === 'accept' || st.mode === 'dismiss') {
+    answerDialog(tid, st, entry, dialogAccepts(st.mode, entry.type), st.promptText);
+    return;
+  }
+  // Unarmed or off: the page is blocked until someone answers.
+  clearTimeout(st.pendingTimer);
+  st.pending = {
+    type: entry.type, message: entry.message, defaultValue: entry.defaultValue, url: entry.url,
+    openedAt: entry.ts, autoDismissAt: entry.ts + dialogAutoDismissMs, entry,
+  };
+  st.pendingTimer = setTimeout(() => {
+    if (st.pending && st.pending.entry === entry) {
+      answerDialog(tid, st, entry, false, null, `auto-dismissed after ${Math.round(dialogAutoDismissMs / 1000)}s unanswered`);
+    }
+  }, dialogAutoDismissMs);
+  pushDialogToDaemon(tid, st.pending);
+  rejectDialogWaiters(tid, new Error(dialogBlockedMessage(tid, st.pending)));
+}
+
+function installDialogListeners() {
+  if (dialogListenersInstalled) return;
+  dialogListenersInstalled = true;
+  chrome.debugger?.onEvent?.addListener((source, method, params) => {
+    const tid = source?.tabId;
+    if (method === 'Page.javascriptDialogOpening') {
+      onDialogOpening(tid, params || {});
+    } else if (method === 'Page.javascriptDialogClosed') {
+      // Answered in the browser by the human (or by us, already cleared).
+      const st = dialogState.get(tid);
+      if (st?.pending) {
+        st.pending.entry.handled = (params?.result ? 'accepted' : 'dismissed') + ' in the browser';
+        clearPending(tid, st);
+      }
+    }
+  });
+  chrome.debugger?.onDetach?.addListener((source) => {
+    const st = dialogState.get(source?.tabId);
+    if (st && st.via === 'cdp') {
+      clearPending(source.tabId, st);
+      st.via = null;
+      st.detached = true;
+    }
+  });
+  // Page backend: a navigation drops the MAIN-world wrapper; put it back.
+  chrome.tabs.onUpdated.addListener((tabId, info) => {
+    const st = dialogState.get(tabId);
+    if (!st || st.via !== 'page' || st.mode === 'off' || !shimWanted(st)) return;
+    if (info.status === 'loading' || info.status === 'complete') {
+      applyDialogShim(tabId, st).catch(() => { /* page not scriptable yet */ });
+    }
+  });
+  chrome.tabs.onRemoved.addListener((tabId) => {
+    const st = dialogState.get(tabId);
+    if (st) clearPending(tabId, st);
+    dialogState.delete(tabId);
+    dialogWaiters.delete(tabId);
+  });
+}
+
+// Runs in the page's MAIN world (serialized by chrome.scripting, so it must
+// be self-contained). Applies `mode` (null = leave as is) and `active` (an
+// agent call is in flight: intercept; false: native dialogs; undefined =
+// leave as is) and returns, then clears, the dialogs logged since the last
+// call. Never blocks: while active, every mode but off answers at once.
+function dialogShimMain(mode, promptText, active) {
+  const KEY = Symbol.for('turboweb.dialogs');
+  let st = window[KEY];
+  if (!st) {
+    st = {
+      log: [], mode: 'off', promptText: null, active: false,
+      orig: { alert: window.alert, confirm: window.confirm, prompt: window.prompt },
+    };
+    Object.defineProperty(window, KEY, { value: st, configurable: true });
+  }
+  const accepts = (type) => st.mode === 'accept' || (st.mode !== 'dismiss' && type === 'alert');
+  const note = (type, message, defaultValue, response) => {
+    const accepted = accepts(type);
+    const entry = { type, message: String(message ?? ''), defaultValue: String(defaultValue ?? ''), url: location.href, ts: Date.now(), handled: accepted ? 'accepted' : 'dismissed' };
+    if (st.mode === 'unarmed') entry.deferred = true;
+    if (response !== undefined) entry.response = response;
+    st.log.push(entry);
+    if (st.log.length > 200) st.log.shift();
+    return accepted;
+  };
+  if (mode) {
+    st.mode = mode;
+    st.promptText = typeof promptText === 'string' ? promptText : null;
+  }
+  if (typeof active === 'boolean') st.active = active;
+  if (mode || typeof active === 'boolean') {
+    if (!st.active || st.mode === 'off') {
+      window.alert = st.orig.alert;
+      window.confirm = st.orig.confirm;
+      window.prompt = st.orig.prompt;
+    } else {
+      window.alert = function alert(message) { note('alert', message, ''); };
+      window.confirm = function confirm(message) { return note('confirm', message, ''); };
+      window.prompt = function prompt(message, defaultValue) {
+        const value = st.promptText ?? (defaultValue == null ? '' : String(defaultValue));
+        const ok = accepts('prompt');
+        note('prompt', message, defaultValue, ok ? value : null);
+        return ok ? value : null;
+      };
+    }
+  }
+  return { mode: st.mode, active: st.active, log: st.log.splice(0) };
+}
+
+// Apply the tab's mode in every frame and move what the frames logged into
+// the background's log (which, unlike the page's, survives navigations).
+async function applyDialogShim(tid, st, setMode = true) {
+  const active = shimWanted(st);
+  const results = await chrome.scripting.executeScript({
+    target: { tabId: tid, allFrames: true },
+    func: dialogShimMain,
+    args: [setMode ? st.mode : null, st.promptText, active],
+    world: 'MAIN',
+  });
+  st.shimActive = active;
+  for (const r of results || []) {
+    for (const entry of r?.result?.log || []) {
+      if (r.frameId) entry.frameId = r.frameId;
+      pushDialog(st, entry);
+    }
+  }
+}
+
+async function armDialogs(tid) {
+  if (chrome?.debugger) {
+    try {
+      await Promise.race([
+        (async () => { await ensureDebugger(tid); await cdpSend(tid, 'Page.enable'); })(),
+        new Promise((_, r) => setTimeout(() => r(new Error('attach timed out')), DIALOG_ARM_TIMEOUT_MS)),
+      ]);
+      return 'cdp';
+    } catch { /* DevTools policy, restricted page: use the page backend */ }
+  }
+  return 'page';
+}
+
+// Start observing dialogs on a tab (idempotent). Failures are retried at
+// most every DIALOG_WATCH_RETRY_MS unless `force` (an explicit handle_dialogs).
+async function watchDialogs(tid, force = false) {
+  installDialogListeners();
+  const st = dialogTab(tid);
+  if (st.via) return st;
+  if (!force && Date.now() - st.watchTriedAt < DIALOG_WATCH_RETRY_MS) return st;
+  st.watchTriedAt = Date.now();
+  const via = await armDialogs(tid);
+  if (via === 'page') {
+    try { await applyDialogShim(tid, st, st.mode !== 'off'); }
+    catch { return st; } // not scriptable (browser page, PDF): try again later
+  }
+  st.via = via;
+  st.detached = false;
+  return st;
+}
+
+async function handleDialogs(params = {}) {
+  const tid = await resolveTab(params.tabId);
+  const { mode, respond } = params;
+  if (mode && !DIALOG_MODES.includes(mode)) throw new Error('mode must be one of ' + DIALOG_MODES.join(', '));
+  if (respond && respond !== 'accept' && respond !== 'dismiss') throw new Error('respond must be accept or dismiss');
+  if (params.autoDismissMs !== undefined && params.autoDismissMs !== null) {
+    const ms = Number(params.autoDismissMs);
+    if (!Number.isFinite(ms)) throw new Error('autoDismissMs must be a number');
+    dialogAutoDismissMs = Math.min(DIALOG_AUTO_DISMISS_MAX_MS, Math.max(DIALOG_AUTO_DISMISS_MIN_MS, ms));
+  }
+  const promptText = typeof params.promptText === 'string' ? params.promptText : null;
+  const st = await watchDialogs(tid, true);
+  if (mode) {
+    st.mode = mode;
+    st.promptText = promptText;
+  }
+
+  const out = { tabId: tid };
+  // A cdp dialog is still open: answer it now if the call says how.
+  if (st.pending) {
+    let accept = null;
+    if (respond) accept = respond === 'accept';
+    else if (mode && mode !== 'off') accept = dialogAccepts(mode, st.pending.type);
+    if (accept !== null) {
+      const entry = st.pending.entry;
+      await answerDialog(tid, st, entry, accept, promptText ?? st.promptText);
+      out.answered = { type: entry.type, message: entry.message, handled: entry.handled, ...(entry.response !== undefined ? { response: entry.response } : {}) };
+    }
+  } else if (respond) {
+    out.note = st.via === 'page'
+      ? 'No dialog is waiting: in this browser, dialogs raised while your calls to the tab run are answered as they open (entries marked deferred were cancelled because no mode was set); outside your calls they are native and left to the human. Set a mode to choose how later ones are answered; connect_bidi reports native ones too.'
+      : 'No dialog is open on this tab.';
+  }
+
+  if (st.via === 'page') {
+    try { await applyDialogShim(tid, st, !!mode); } catch { /* page not scriptable: return what we have */ }
+  }
+  const dialogs = st.log.slice();
+  if (params.clear) st.log.length = 0;
+  Object.assign(out, {
+    mode: st.mode, via: st.via, pending: publicPending(st.pending), dialogs,
+    autoDismissMs: dialogAutoDismissMs,
+  });
+  if (st.detached) out.note = 'The debugger was detached, so this tab\'s dialogs are no longer observed; call handle_dialogs again to re-attach.';
+  if (params.clear) out.cleared = dialogs.length;
+  return out;
+}
+
+// Switch the page shim on for an agent call, so a dialog the call itself
+// raises is answered instead of freezing the page under it. Bounded: a page
+// that cannot be scripted right now must not delay the call.
+async function engageDialogShim(tid, st) {
+  if (!st.via && !chrome?.debugger) {
+    await watchDialogs(tid).catch(() => { /* observation is best effort */ });
+  }
+  if (!st.via) {
+    watchDialogs(tid).catch(() => { /* observation is best effort */ });
+    return;
+  }
+  if (st.via !== 'page' || st.shimActive || st.mode === 'off') return;
+  await Promise.race([
+    applyDialogShim(tid, st).catch(() => { /* not scriptable: the call goes ahead */ }),
+    new Promise((r) => setTimeout(r, DIALOG_SHIM_ENGAGE_TIMEOUT_MS)),
+  ]);
+}
+
+// The call is done: after the grace, hand dialogs back to the human.
+function releaseDialogShim(tid, st) {
+  st.inflight = Math.max(0, st.inflight - 1);
+  if (st.inflight > 0) return;
+  clearTimeout(st.graceTimer);
+  st.graceTimer = setTimeout(() => {
+    st.graceTimer = null;
+    if (st.inflight === 0 && st.shimActive && dialogState.get(tid) === st) {
+      applyDialogShim(tid, st).catch(() => { st.shimActive = false; /* page gone or navigating */ });
+    }
+  }, DIALOG_SHIM_GRACE_MS);
+}
+
+// dispatch: every tab-scoped call goes through here. A tab blocked by an open
+// dialog is refused at once; otherwise dialog observation is started for the
+// tab (on Chrome in the background, not delaying the call; on the page
+// backend the shim is switched on first) and the call is raced against a
+// dialog opening while it runs.
+async function dispatch(action, params = {}) {
+  const tid = params.tabId;
+  if (tid == null || DIALOG_EXEMPT_ACTIONS.has(action)) return dispatchAction(action, params);
+  const known = dialogState.get(tid);
+  if (known?.pending) throw new Error(dialogBlockedMessage(tid, known.pending));
+  const st = dialogTab(tid);
+  st.inflight++;
+  clearTimeout(st.graceTimer);
+  st.graceTimer = null;
+  try {
+    await engageDialogShim(tid, st);
+    return await raceDialog(tid, dispatchAction(action, params));
+  } finally {
+    releaseDialogShim(tid, st);
+  }
+}
+
+// --- wait_for (turboweb-ai5.5) -----------------------------------------------
+// Polls until every given condition holds at once, or the timeout passes.
+// The loop lives here, not in the content script, because a navigation tears
+// the content script down mid-wait; each poll re-reaches whatever document is
+// current. A failed poll (page navigating, frame not loaded yet) counts as
+// "not met"; only a bad selector/regex (`invalid`) stops the wait early.
+const WAIT_FOR_DEFAULT_TIMEOUT_MS = 10000;
+const WAIT_FOR_MAX_TIMEOUT_MS = 120000;
+const WAIT_FOR_DEFAULT_POLL_MS = 250;
+
+function parseWaitRegexBg(s) {
+  const m = /^\/(.*)\/([dgimsuvy]*)$/s.exec(s);
+  return m ? new RegExp(m[1], m[2]) : new RegExp(s);
+}
+
+async function waitFor(params = {}) {
+  const tid = await resolveTab(params.tabId);
+  const clamp = (v, lo, hi, d) => Math.min(hi, Math.max(lo, Number.isFinite(Number(v)) && v !== null ? Number(v) : d));
+  const timeoutMs = clamp(params.timeoutMs, 0, WAIT_FOR_MAX_TIMEOUT_MS, WAIT_FOR_DEFAULT_TIMEOUT_MS);
+  const pollMs = clamp(params.pollMs, 50, 5000, WAIT_FOR_DEFAULT_POLL_MS);
+  let urlRe = null;
+  if (params.urlRegex) {
+    try { urlRe = parseWaitRegexBg(params.urlRegex); }
+    catch (e) { throw new Error('urlRegex: ' + e.message); }
+  }
+  const check = {};
+  for (const k of ['selector', 'state', 'text', 'textRegex', 'readyState', 'networkIdleMs', 'frame']) {
+    if (params[k] !== undefined && params[k] !== null && params[k] !== '') check[k] = params[k];
+  }
+  const needsContent = Object.keys(check).some(k => k !== 'frame' && k !== 'state');
+  if (!urlRe && !needsContent) {
+    throw new Error('wait_for needs at least one condition: selector, text, textRegex, urlRegex, readyState or networkIdleMs');
+  }
+  const start = Date.now();
+  check.since = start;
+  let polls = 0;
+  for (;;) {
+    polls++;
+    let met = true;
+    const status = {};
+    try {
+      const tab = await chrome.tabs.get(tid);
+      status.url = tab.url;
+      if (urlRe) {
+        status.urlMatched = urlRe.test(tab.url || '');
+        met = met && status.urlMatched;
+      }
+    } catch (e) {
+      throw new Error('tab ' + tid + ' is gone: ' + e.message);
+    }
+    if (needsContent && met) {
+      try {
+        const c = await toContent(tid, 'wait_check', check);
+        if (c && c.invalid) throw Object.assign(new Error(c.invalid), { invalid: true });
+        const { met: cMet, ...rest } = c || {};
+        Object.assign(status, rest);
+        met = met && !!cMet;
+      } catch (e) {
+        if (e.invalid) throw e;
+        status.pending = e.message;
+        met = false;
+      }
+    }
+    const elapsedMs = Date.now() - start;
+    if (met) return { met: true, elapsedMs, polls, ...status };
+    if (elapsedMs >= timeoutMs) return { met: false, timedOut: true, elapsedMs, polls, ...status };
+    await sleepMs(Math.min(pollMs, Math.max(0, timeoutMs - elapsedMs)));
+  }
+}
+
 /**
  * Main command dispatcher. Routes incoming WS actions to the appropriate handler:
  * - Background-handled: list_tabs, navigate, screenshot, execute_js, adapt_script, turbo_snapshot
@@ -1938,7 +2606,7 @@ async function adaptScript(tabId, code, persist = false) {
  * @param {Object} params - Command parameters
  * @returns {any} Command result
  */
-async function dispatch(action, params) {
+async function dispatchAction(action, params) {
   switch (action) {
     // --- Background-handled commands ---
     case 'list_tabs': {
@@ -1997,7 +2665,14 @@ async function dispatch(action, params) {
       return await ungroupTabs(params);
 
     case 'wake_tab':
-      return await wakeTab(params.tabId, params.timeoutMs);
+      return await wakeTab(params.tabId, params.timeoutMs, !!params.bringToFront);
+
+    case 'tab_url': {
+      // The server's expectUrl guard (turboweb-ai5.12): where is this tab now?
+      const tid = await resolveTab(params.tabId);
+      const tab = await chrome.tabs.get(tid);
+      return { url: tab.url || tab.pendingUrl || '', title: tab.title, status: tab.status };
+    }
 
     case 'navigate': {
       const tid = await resolveTab(params.tabId);
@@ -2066,34 +2741,32 @@ async function dispatch(action, params) {
       return await cdpScroll(params.tabId, params.x, params.y, params.deltaX, params.deltaY, params.selector, params.frame);
 
     case 'set_input_files':
-      return await setInputFiles(params.tabId, params.selector, params.files);
+      return await setInputFiles(params.tabId, params.selector, params.files, params.frame,
+        params.fileHostPort ? { fileHostPort: params.fileHostPort, fileGrants: params.fileGrants } : null);
 
     case 'intercept_file_chooser':
       return await interceptFileChooser(params.tabId, !!params.enable, params.files);
 
     // Non-CDP file upload: routed to the content script (NOT chrome.debugger),
-    // so it works when CDP is unavailable and in Firefox. The bytes are
-    // fetched by the content script from the loopback file host; only the
-    // token + metadata travel through here.
+    // so it works when CDP is unavailable and in Firefox. The background
+    // fetches the bytes from the loopback file host and passes them to the
+    // content script of the target frame (see dragDropFile).
     case 'drag_drop_file':
-      return await toContent(params.tabId, 'drag_drop_file', {
-        selector: params.selector,
-        fileName: params.fileName,
-        mimeType: params.mimeType,
-        size: params.size,
-        fileToken: params.fileToken,
-        fileHostPort: params.fileHostPort,
-      });
+      return await dragDropFile(params);
 
     // --- Content-script commands ---
     case 'extract_text':
       return await toContent(params.tabId, 'extract_text', {
         selector: params.selector, region: params.region, max: params.max, frame: params.frame,
+        format: params.format, includeHidden: params.includeHidden,
+        maxChars: params.maxChars, offset: params.offset,
       });
 
     case 'find_text':
       return await toContent(params.tabId, 'find_text', {
         query: params.query, max: params.max, caseSensitive: params.caseSensitive, frame: params.frame,
+        regex: params.regex, selector: params.selector, includeHidden: params.includeHidden,
+        context: params.context, contextLines: params.contextLines,
       });
 
     case 'inspect':
@@ -2109,11 +2782,13 @@ async function dispatch(action, params) {
       return await toContent(params.tabId, 'list_frames');
 
     case 'query_elements':
-      return await toContent(params.tabId, 'query_elements', { selector: params.selector, limit: params.limit, frame: params.frame });
+      return await toContent(params.tabId, 'query_elements', {
+        selector: params.selector, limit: params.limit, frame: params.frame, ...targetingParams(params),
+      });
 
     case 'page_capabilities': {
       const tid = await resolveTab(params.tabId);
-      const page = await toContent(tid, 'page_capabilities');
+      const page = await toContent(tid, 'page_capabilities', { textHead: params.textHead });
       // The CSP eval probe must run in the page's MAIN world: execute_js runs
       // there and the page's own CSP (not the extension's) governs eval. A
       // strict script-src without 'unsafe-eval' makes execute_js silently
@@ -2156,12 +2831,17 @@ async function dispatch(action, params) {
     }
 
     case 'click':
-      return await toContent(params.tabId, 'click', { selector: params.selector, x: params.x, y: params.y, frame: params.frame });
+      return await toContent(params.tabId, 'click', {
+        selector: params.selector, x: params.x, y: params.y, frame: params.frame, ...targetingParams(params),
+      });
 
     case 'type_text':
       return await toContent(params.tabId, 'type_text', {
         selector: params.selector, text: params.text,
         clear: params.clear, pressEnter: params.pressEnter, frame: params.frame,
+        // `text` is the text to type; the field matcher is targetText/targetTextRegex.
+        targetText: params.targetText, targetTextRegex: params.targetTextRegex,
+        within: params.within, nth: params.nth, visibleOnly: params.visibleOnly,
       });
 
     case 'scroll':
@@ -2177,7 +2857,13 @@ async function dispatch(action, params) {
       });
 
     case 'capture_page':
-      return await toContent(params.tabId, 'capture_page', { scroll: params.scroll });
+      return await toContent(params.tabId, 'capture_page', {
+        scroll: params.scroll,
+        inlineResources: !!params.inlineResources,
+        stripScripts: !!params.stripScripts,
+        maxResourceBytes: params.maxResourceBytes,
+        maxTotalBytes: params.maxTotalBytes,
+      });
 
     case 'get_page_structure':
       return await toContent(params.tabId, 'get_page_structure', {
@@ -2186,11 +2872,44 @@ async function dispatch(action, params) {
 
     case 'fill_input':
       return await toContent(params.tabId, 'fill_input', {
-        selector: params.selector, value: params.value, frame: params.frame,
+        selector: params.selector, value: params.value, frame: params.frame, ...targetingParams(params),
+        optionText: params.optionText, optionRegex: params.optionRegex, blur: params.blur,
       });
+
+    // page_fetch (turboweb-ai5.2): same-session HTTP issued by the content
+    // script of the (optionally framed) page, so it carries that document's
+    // origin and cookies. Only data fields are forwarded.
+    case 'page_fetch': {
+      const keys = ['url', 'method', 'headers', 'body', 'form', 'formFrom', 'credentials',
+        'responseType', 'maxBytes', 'timeoutMs', 'select', 'requests', 'delayMs', 'concurrency', 'frame'];
+      const fwd = {};
+      for (const k of keys) if (params[k] !== undefined) fwd[k] = params[k];
+      return await toContent(params.tabId, 'page_fetch', fwd);
+    }
+
+    case 'wait_for':
+      return await waitFor(params);
+
+    case 'handle_dialogs':
+      return await handleDialogs(params);
 
     case 'inject_script':
       return await toContent(params.tabId, 'inject_script', { code: params.code });
+
+    case 'read_form':
+      return await toContent(params.tabId, 'read_form', {
+        selector: params.selector, visibleOnly: params.visibleOnly, includeHidden: params.includeHidden,
+        serialize: params.serialize, includeOptions: params.includeOptions, errors: params.errors,
+        frame: params.frame,
+      });
+
+    case 'extract_table':
+      return await toContent(params.tabId, 'extract_table', {
+        selector: params.selector, hasHeader: params.hasHeader, rowText: params.rowText,
+        rowRegex: params.rowRegex, columns: params.columns, includeLinks: params.includeLinks,
+        caseSensitive: params.caseSensitive, limit: params.limit, offset: params.offset,
+        frame: params.frame,
+      });
 
     case 'inspect_form': {
       // try_url_prefill's discovery/verification action. If `url` is given

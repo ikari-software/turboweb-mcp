@@ -124,9 +124,11 @@ func registerTabTools(s *server.MCPServer) {
 				"page tools fail on such a tab. This loads it in place, waits for the page, and reports "+
 				"`loaded` and `interactive` (false with a `reason` for pages no extension can script, e.g. browser "+
 				"settings or the PDF viewer). Focus and window order are untouched. Call it before reading or "+
-				"driving a tab the user is not looking at. `screenshot` still needs the tab in front."),
+				"driving a tab the user is not looking at. `screenshot` still needs the tab in front: pass "+
+				"bringToFront:true to activate the tab and focus its window as well."),
 			tabIDParam(),
 			mcp.WithNumber("timeoutMs", mcp.Description("How long to wait for the page to load (default 20000)")),
+			mcp.WithBoolean("bringToFront", mcp.Description("Also make this the active tab and focus its window (default false; the user sees the switch)")),
 		),
 		handleWakeTab,
 	)
