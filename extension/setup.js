@@ -42,6 +42,8 @@ globalThis.chrome = {
     get: vi.fn().mockResolvedValue({}),
     update: vi.fn().mockResolvedValue({}),
     reload: vi.fn().mockResolvedValue(undefined),
+    goBack: vi.fn().mockResolvedValue(undefined),
+    goForward: vi.fn().mockResolvedValue(undefined),
     create: vi.fn().mockResolvedValue({}),
     move: vi.fn().mockResolvedValue({}),
     remove: vi.fn().mockResolvedValue(undefined),
