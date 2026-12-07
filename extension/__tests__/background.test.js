@@ -1331,6 +1331,41 @@ describe('dispatch', () => {
     expect(msg).toMatch(/about:preferences, a browser-internal page/);
   });
 
+  it('explainError — the Chrome Web Store is browser-internal only on Chrome', async () => {
+    const store = 'https://chrome.google.com/webstore/devconsole/abc';
+    const err = () => new Error('An unexpected error occurred');
+    chrome.tabs.get.mockResolvedValue({ id: 4, url: store, status: 'complete' });
+    delete chrome.runtime.getBrowserInfo;
+    expect(await api.explainError(err(), { tabId: 4 })).toMatch(/a browser-internal page/);
+    chrome.tabs.get.mockResolvedValue({ id: 4, url: 'https://chromewebstore.google.com/detail/x', status: 'complete' });
+    expect(await api.explainError(err(), { tabId: 4 })).toMatch(/a browser-internal page/);
+
+    // Firefox and Zen (both answer runtime.getBrowserInfo) let extensions drive it.
+    chrome.runtime.getBrowserInfo = vi.fn().mockResolvedValue({ name: 'Firefox' });
+    try {
+      chrome.tabs.get.mockResolvedValue({ id: 4, url: store, status: 'complete' });
+      const msg = await api.explainError(err(), { tabId: 4 });
+      expect(msg).not.toMatch(/browser-internal/);
+      expect(msg).toMatch(/did not answer/);
+      chrome.tabs.get.mockResolvedValue({ id: 4, url: 'about:preferences', status: 'complete' });
+      expect(await api.explainError(err(), { tabId: 4 })).toMatch(/a browser-internal page/);
+    } finally {
+      delete chrome.runtime.getBrowserInfo;
+    }
+  });
+
+  it('explainError — leaves the missing-debugger error to the server, without tab hints', async () => {
+    const raw = 'chrome.debugger is not available in this browser. On Firefox / Zen, trusted-input tools ' +
+      '(cdp_click, cdp_type, cdp_key, cdp_scroll, get_cookies, set_input_files) require a BiDi connection.';
+    for (const url of ['https://chrome.google.com/webstore/devconsole/abc', 'about:preferences', 'https://a.com']) {
+      chrome.tabs.get.mockResolvedValue({ id: 4, url, status: 'complete' });
+      // No "What to do:" here, so errhints.go can add its BiDi / click-type_text advice.
+      expect(await api.explainError(new Error(raw), { tabId: 4 }, 'cdp_click')).toBe(raw);
+    }
+    chrome.tabs.get.mockResolvedValue({ id: 4, discarded: true, url: 'https://a.com', status: 'complete' });
+    expect(await api.explainError(new Error(raw), { tabId: 4 }, 'cdp_click')).toBe(raw);
+  });
+
   it('explainError — tells the agent to stay in this browser when the page is silent', async () => {
     chrome.tabs.get.mockResolvedValue({ id: 4, url: 'https://a.com', status: 'complete' });
     const msg = await api.explainError(new Error('Could not establish connection. Receiving end does not exist.'), { tabId: 4 });
