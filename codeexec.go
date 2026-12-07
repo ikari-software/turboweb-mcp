@@ -48,8 +48,11 @@ var codeTools = map[string]bool{
 }
 
 // codeExecAlternatives is the guidance given when code execution is refused.
-var codeExecAlternatives = "read with extract_text, find_text, query_elements, inspect, get_html, page_yaml or get_storage; " +
-	"act with click, type_text, fill_input, scroll, navigate or the cdp_* tools"
+var codeExecAlternatives = "read with extract_text or find_text (regex, context, hidden text, paging), " +
+	"query_elements, inspect, get_html, read_form, extract_table, page_yaml or get_storage; " +
+	"act with click, type_text, fill_input (option text, events), scroll, set_input_files, " +
+	"drag_drop_file, navigate or the cdp_* tools; " +
+	"fetch with page_fetch, wait with wait_for, dialogs with handle_dialogs"
 
 // canRunCode reports whether this browser's extension can run code strings.
 // Extensions that predate caps (no caps field in the hello) could all do it.
