@@ -2112,10 +2112,14 @@ function targetingParams(params) {
 //     page — no chrome.debugger (Firefox) or attach refused: dialogShimMain,
 //            a function bundled with the extension, runs in the page's MAIN
 //            world and wraps alert/confirm/prompt. It takes only data (mode,
-//            promptText) and never blocks: an unarmed dialog is logged and
-//            answered at once (alert acknowledged, confirm/prompt cancelled,
-//            marked deferred). Re-applied after navigations; it misses
-//            beforeunload and dialogs raised before it is back.
+//            promptText, active) and never blocks: an unarmed dialog is
+//            logged and answered at once (alert acknowledged, confirm/prompt
+//            cancelled, marked deferred). It intercepts only while an agent
+//            call to the tab is in flight, plus DIALOG_SHIM_GRACE_MS after
+//            (turboweb-dak): outside that window the native functions are
+//            back, so a human's dialog opens natively and is theirs. It
+//            misses beforeunload and dialogs raised before it is (re)applied;
+//            the server's BiDi channel (bidi_dialogs.go) covers those.
 //   An unarmed (or mode off) cdp dialog stays open: it is recorded as the
 //   tab's pending dialog, pushed to the daemon, and every call to the tab —
 //   already in flight or new — fails at once with a message naming it.
@@ -2133,6 +2137,11 @@ const DIALOG_AUTO_DISMISS_MIN_MS = 5000;
 const DIALOG_AUTO_DISMISS_MAX_MS = 1800000;
 const DIALOG_WATCH_RETRY_MS = 10000;
 const DIALOG_ARM_TIMEOUT_MS = 3000;
+// Page backend: how long the shim keeps intercepting after the last agent
+// call to the tab ends (a dialog raised by a timer or fetch the call set off),
+// and how long a call waits for the shim to switch on.
+const DIALOG_SHIM_GRACE_MS = 2000;
+const DIALOG_SHIM_ENGAGE_TIMEOUT_MS = 1500;
 // Actions that never touch the page, so they stay usable while it is blocked.
 const DIALOG_EXEMPT_ACTIONS = new Set([
   'handle_dialogs', 'list_tabs', 'open_tab', 'close_tabs', 'move_tabs', 'group_tabs',
@@ -2146,10 +2155,19 @@ let dialogListenersInstalled = false;
 function dialogTab(tid) {
   let st = dialogState.get(tid);
   if (!st) {
-    st = { mode: 'unarmed', promptText: null, via: null, log: [], pending: null, pendingTimer: null, watchTriedAt: 0 };
+    st = {
+      mode: 'unarmed', promptText: null, via: null, log: [], pending: null, pendingTimer: null, watchTriedAt: 0,
+      inflight: 0, graceTimer: null, shimActive: false,
+    };
     dialogState.set(tid, st);
   }
   return st;
+}
+
+// Page backend: the shim intercepts only while an agent call is in flight on
+// the tab or within the grace after it.
+function shimWanted(st) {
+  return st.inflight > 0 || st.graceTimer != null;
 }
 
 function dialogAccepts(mode, type) {
@@ -2295,7 +2313,7 @@ function installDialogListeners() {
   // Page backend: a navigation drops the MAIN-world wrapper; put it back.
   chrome.tabs.onUpdated.addListener((tabId, info) => {
     const st = dialogState.get(tabId);
-    if (!st || st.via !== 'page' || st.mode === 'off') return;
+    if (!st || st.via !== 'page' || st.mode === 'off' || !shimWanted(st)) return;
     if (info.status === 'loading' || info.status === 'complete') {
       applyDialogShim(tabId, st).catch(() => { /* page not scriptable yet */ });
     }
@@ -2309,15 +2327,16 @@ function installDialogListeners() {
 }
 
 // Runs in the page's MAIN world (serialized by chrome.scripting, so it must
-// be self-contained). Applies `mode` (null = leave as is) and returns, then
-// clears, the dialogs logged since the last call. Never blocks: every mode
-// but off answers at once.
-function dialogShimMain(mode, promptText) {
+// be self-contained). Applies `mode` (null = leave as is) and `active` (an
+// agent call is in flight: intercept; false: native dialogs; undefined =
+// leave as is) and returns, then clears, the dialogs logged since the last
+// call. Never blocks: while active, every mode but off answers at once.
+function dialogShimMain(mode, promptText, active) {
   const KEY = Symbol.for('turboweb.dialogs');
   let st = window[KEY];
   if (!st) {
     st = {
-      log: [], mode: 'off', promptText: null,
+      log: [], mode: 'off', promptText: null, active: false,
       orig: { alert: window.alert, confirm: window.confirm, prompt: window.prompt },
     };
     Object.defineProperty(window, KEY, { value: st, configurable: true });
@@ -2335,7 +2354,10 @@ function dialogShimMain(mode, promptText) {
   if (mode) {
     st.mode = mode;
     st.promptText = typeof promptText === 'string' ? promptText : null;
-    if (mode === 'off') {
+  }
+  if (typeof active === 'boolean') st.active = active;
+  if (mode || typeof active === 'boolean') {
+    if (!st.active || st.mode === 'off') {
       window.alert = st.orig.alert;
       window.confirm = st.orig.confirm;
       window.prompt = st.orig.prompt;
@@ -2350,18 +2372,20 @@ function dialogShimMain(mode, promptText) {
       };
     }
   }
-  return { mode: st.mode, log: st.log.splice(0) };
+  return { mode: st.mode, active: st.active, log: st.log.splice(0) };
 }
 
 // Apply the tab's mode in every frame and move what the frames logged into
 // the background's log (which, unlike the page's, survives navigations).
 async function applyDialogShim(tid, st, setMode = true) {
+  const active = shimWanted(st);
   const results = await chrome.scripting.executeScript({
     target: { tabId: tid, allFrames: true },
     func: dialogShimMain,
-    args: [setMode ? st.mode : null, st.promptText],
+    args: [setMode ? st.mode : null, st.promptText, active],
     world: 'MAIN',
   });
+  st.shimActive = active;
   for (const r of results || []) {
     for (const entry of r?.result?.log || []) {
       if (r.frameId) entry.frameId = r.frameId;
@@ -2431,7 +2455,7 @@ async function handleDialogs(params = {}) {
     }
   } else if (respond) {
     out.note = st.via === 'page'
-      ? 'No dialog is waiting: in this browser dialogs are answered as they open (entries marked deferred were cancelled because no handler was armed). Set a mode to choose how later ones are answered.'
+      ? 'No dialog is waiting: in this browser, dialogs raised while your calls to the tab run are answered as they open (entries marked deferred were cancelled because no mode was set); outside your calls they are native and left to the human. Set a mode to choose how later ones are answered; connect_bidi reports native ones too.'
       : 'No dialog is open on this tab.';
   }
 
@@ -2449,17 +2473,57 @@ async function handleDialogs(params = {}) {
   return out;
 }
 
+// Switch the page shim on for an agent call, so a dialog the call itself
+// raises is answered instead of freezing the page under it. Bounded: a page
+// that cannot be scripted right now must not delay the call.
+async function engageDialogShim(tid, st) {
+  if (!st.via && !chrome?.debugger) {
+    await watchDialogs(tid).catch(() => { /* observation is best effort */ });
+  }
+  if (!st.via) {
+    watchDialogs(tid).catch(() => { /* observation is best effort */ });
+    return;
+  }
+  if (st.via !== 'page' || st.shimActive || st.mode === 'off') return;
+  await Promise.race([
+    applyDialogShim(tid, st).catch(() => { /* not scriptable: the call goes ahead */ }),
+    new Promise((r) => setTimeout(r, DIALOG_SHIM_ENGAGE_TIMEOUT_MS)),
+  ]);
+}
+
+// The call is done: after the grace, hand dialogs back to the human.
+function releaseDialogShim(tid, st) {
+  st.inflight = Math.max(0, st.inflight - 1);
+  if (st.inflight > 0) return;
+  clearTimeout(st.graceTimer);
+  st.graceTimer = setTimeout(() => {
+    st.graceTimer = null;
+    if (st.inflight === 0 && st.shimActive && dialogState.get(tid) === st) {
+      applyDialogShim(tid, st).catch(() => { st.shimActive = false; /* page gone or navigating */ });
+    }
+  }, DIALOG_SHIM_GRACE_MS);
+}
+
 // dispatch: every tab-scoped call goes through here. A tab blocked by an open
 // dialog is refused at once; otherwise dialog observation is started for the
-// tab (in the background, not delaying the call) and the call is raced against
-// a dialog opening while it runs.
+// tab (on Chrome in the background, not delaying the call; on the page
+// backend the shim is switched on first) and the call is raced against a
+// dialog opening while it runs.
 async function dispatch(action, params = {}) {
   const tid = params.tabId;
   if (tid == null || DIALOG_EXEMPT_ACTIONS.has(action)) return dispatchAction(action, params);
-  const st = dialogState.get(tid);
-  if (st?.pending) throw new Error(dialogBlockedMessage(tid, st.pending));
-  watchDialogs(tid).catch(() => { /* observation is best effort */ });
-  return raceDialog(tid, dispatchAction(action, params));
+  const known = dialogState.get(tid);
+  if (known?.pending) throw new Error(dialogBlockedMessage(tid, known.pending));
+  const st = dialogTab(tid);
+  st.inflight++;
+  clearTimeout(st.graceTimer);
+  st.graceTimer = null;
+  try {
+    await engageDialogShim(tid, st);
+    return await raceDialog(tid, dispatchAction(action, params));
+  } finally {
+    releaseDialogShim(tid, st);
+  }
 }
 
 // --- wait_for (turboweb-ai5.5) -----------------------------------------------
