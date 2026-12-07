@@ -278,7 +278,7 @@ describe('dialogs via the page backend (no debugger)', () => {
     const call = chrome.scripting.executeScript.mock.calls[0][0];
     expect(call.world).toBe('MAIN');
     expect(call.func).toBe(api.dialogShimMain);
-    expect(call.args).toEqual(['unarmed', null]);
+    expect(call.args).toEqual(['unarmed', null, true]); // on for the call in flight
     expect(call.target).toEqual({ tabId: 50, allFrames: true });
   });
 
@@ -291,7 +291,8 @@ describe('dialogs via the page backend (no debugger)', () => {
       { frameId: 4, result: { mode: 'record', log: [{ type: 'alert', message: 'framed', handled: 'accepted' }] } },
     ]);
     const r = await api.dispatch('handle_dialogs', { tabId: 51, mode: 'accept' });
-    expect(chrome.scripting.executeScript.mock.calls.at(-1)[0].args).toEqual(['accept', null]);
+    // handle_dialogs is no page call: the shim stores the mode but leaves dialogs native.
+    expect(chrome.scripting.executeScript.mock.calls.at(-1)[0].args).toEqual(['accept', null, false]);
     expect(r).toMatchObject({ via: 'page', mode: 'accept', pending: null });
     expect(r.dialogs).toEqual([
       { type: 'confirm', message: 'Sure?', handled: 'dismissed', deferred: true },
@@ -301,20 +302,74 @@ describe('dialogs via the page backend (no debugger)', () => {
     expect(resp.note).toMatch(/answered as they open/);
   });
 
-  it('re-applies the mode after a navigation', async () => {
+  it('re-applies the mode after a navigation during an agent call, not otherwise', async () => {
     chrome.debugger.attach.mockRejectedValue(new Error('no'));
     chrome.scripting.executeScript.mockResolvedValue([{ frameId: 0, result: { mode: 'dismiss', log: [] } }]);
     await api.dispatch('handle_dialogs', { tabId: 52, mode: 'dismiss' });
     chrome.scripting.executeScript.mockClear();
     chrome.tabs.onUpdated._fire(52, { status: 'complete' });
+    expect(chrome.scripting.executeScript).not.toHaveBeenCalled(); // the human's navigation: natives
+
+    contentReplies(() => ({ ok: true }));
+    await api.dispatch('query_elements', { tabId: 52, selector: 'a' }); // grace still running after it
+    chrome.scripting.executeScript.mockClear();
+    chrome.tabs.onUpdated._fire(52, { status: 'complete' });
     expect(chrome.scripting.executeScript).toHaveBeenCalledTimes(1);
-    expect(chrome.scripting.executeScript.mock.calls[0][0].args).toEqual(['dismiss', null]);
+    expect(chrome.scripting.executeScript.mock.calls[0][0].args).toEqual(['dismiss', null, true]);
+  });
+
+  it('intercepts only while an agent call runs, then hands dialogs back to the human', async () => {
+    chrome.debugger.attach.mockRejectedValue(new Error('no'));
+    chrome.scripting.executeScript.mockResolvedValue([{ frameId: 0, result: { mode: 'unarmed', log: [] } }]);
+    await api.dispatch('handle_dialogs', { tabId: 53 });
+    expect(chrome.scripting.executeScript.mock.calls[0][0].args).toEqual(['unarmed', null, false]);
+    expect(api.dialogState.get(53).shimActive).toBe(false);
+
+    contentReplies(() => ({ ok: true }));
+    const args = () => chrome.scripting.executeScript.mock.calls.map(c => c[0].args);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      chrome.scripting.executeScript.mockClear();
+      await api.dispatch('query_elements', { tabId: 53, selector: 'a' });
+      expect(args()).toEqual([['unarmed', null, true]]); // switched on before the call ran
+      await api.dispatch('query_elements', { tabId: 53, selector: 'b' });
+      expect(args()).toHaveLength(1); // still on: no second round trip
+      vi.advanceTimersByTime(1999);
+      expect(args()).toHaveLength(1);
+      vi.advanceTimersByTime(2);
+      expect(args()).toEqual([['unarmed', null, true], ['unarmed', null, false]]); // natives back
+    } finally {
+      vi.useRealTimers();
+    }
+    await vi.waitFor(() => expect(api.dialogState.get(53).shimActive).toBe(false));
+  });
+
+  it('keeps intercepting while overlapping calls are in flight', async () => {
+    chrome.debugger.attach.mockRejectedValue(new Error('no'));
+    chrome.scripting.executeScript.mockResolvedValue([{ frameId: 0, result: { mode: 'unarmed', log: [] } }]);
+    await api.dispatch('handle_dialogs', { tabId: 54 });
+    let finishSlow;
+    chrome.tabs.sendMessage.mockImplementation((_id, msg, _opts, cb) => {
+      if (msg.action === 'ping') { if (cb) cb({ ok: true }); return; }
+      if (msg.params?.selector === 'slow') { finishSlow = () => cb({ ok: true }); return; }
+      if (cb) cb({ ok: true });
+    });
+    const slow = api.dispatch('query_elements', { tabId: 54, selector: 'slow' });
+    await vi.waitFor(() => expect(finishSlow).toBeTypeOf('function'));
+    await api.dispatch('query_elements', { tabId: 54, selector: 'fast' });
+    const st = api.dialogState.get(54);
+    expect(st.inflight).toBe(1);
+    expect(st.graceTimer).toBeNull(); // the slow call is still running: no countdown yet
+    finishSlow();
+    await slow;
+    expect(st.inflight).toBe(0);
+    expect(st.graceTimer).not.toBeNull();
   });
 });
 
 describe('dialogShimMain (runs in the page MAIN world)', () => {
   it('unarmed: logs and answers at once (deferred), never blocks', () => {
-    api.dialogShimMain('unarmed', null);
+    api.dialogShimMain('unarmed', null, true);
     expect(window.alert('hi')).toBeUndefined();
     expect(window.confirm('sure?')).toBe(false);
     expect(window.prompt('name?', 'd')).toBeNull();
@@ -328,7 +383,7 @@ describe('dialogShimMain (runs in the page MAIN world)', () => {
 
   it('wraps, logs, answers per mode, and restores on off', () => {
     const native = { alert: window.alert, confirm: window.confirm, prompt: window.prompt };
-    api.dialogShimMain('record', null);
+    api.dialogShimMain('record', null, true);
     expect(window.confirm('sure?')).toBe(false);
     let r = api.dialogShimMain(null);
     expect(r.log.map(e => [e.type, e.message, e.handled, e.deferred])).toEqual([['confirm', 'sure?', 'dismissed', undefined]]);
@@ -347,5 +402,28 @@ describe('dialogShimMain (runs in the page MAIN world)', () => {
     expect(window.alert).toBe(native.alert);
     expect(window.confirm).toBe(native.confirm);
     expect(window.prompt).toBe(native.prompt);
+  });
+
+  it('inactive (no agent call in flight): dialogs stay native and the mode is kept', () => {
+    const native = { alert: window.alert, confirm: window.confirm, prompt: window.prompt };
+    let r = api.dialogShimMain('dismiss', null, false);
+    expect(r).toMatchObject({ mode: 'dismiss', active: false });
+    expect(window.confirm).toBe(native.confirm);
+
+    r = api.dialogShimMain(null, null, true); // a call starts: the stored mode applies
+    expect(r.active).toBe(true);
+    expect(window.confirm).not.toBe(native.confirm);
+    expect(window.confirm('go?')).toBe(false);
+
+    r = api.dialogShimMain(null, null, false); // it ended: the human's again
+    expect(window.alert).toBe(native.alert);
+    expect(window.confirm).toBe(native.confirm);
+    expect(window.prompt).toBe(native.prompt);
+    expect(r.log.map(e => [e.type, e.handled])).toEqual([['confirm', 'dismissed']]);
+
+    // Reading the log (no mode, no active) changes nothing.
+    api.dialogShimMain(null);
+    expect(window.confirm).toBe(native.confirm);
+    api.dialogShimMain('off', null, false);
   });
 });

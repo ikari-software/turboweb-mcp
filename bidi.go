@@ -24,8 +24,13 @@ type BiDiClient struct {
 	pmu      sync.Mutex // protects pending map
 	nextID   atomic.Int64
 	handlers map[string][]EventHandler
-	hmu      sync.RWMutex // protects handlers
+	ordered  map[string][]EventHandler // run inline, in arrival order
+	hmu      sync.RWMutex              // protects handlers and ordered
 	closed   chan struct{}
+	// promptsOwned: this server created the session with
+	// unhandledPromptBehavior "ignore", so prompts stay open and are
+	// reported to the dialog channel (bidi_dialogs.go).
+	promptsOwned bool
 }
 
 type bidiPending struct {
@@ -83,6 +88,7 @@ func ConnectBiDi(wsURL string) (*BiDiClient, error) {
 		conn:     conn,
 		pending:  make(map[int64]*bidiPending),
 		handlers: make(map[string][]EventHandler),
+		ordered:  make(map[string][]EventHandler),
 		closed:   make(chan struct{}),
 	}
 
@@ -191,6 +197,15 @@ func (c *BiDiClient) OnEvent(method string, handler EventHandler) {
 	c.handlers[method] = append(c.handlers[method], handler)
 }
 
+// OnEventOrdered registers a handler that runs on the read loop itself, so
+// events reach it in the order they arrived. It must return quickly and must
+// not wait on a BiDi command (the read loop delivers the response).
+func (c *BiDiClient) OnEventOrdered(method string, handler EventHandler) {
+	c.hmu.Lock()
+	defer c.hmu.Unlock()
+	c.ordered[method] = append(c.ordered[method], handler)
+}
+
 // readLoop reads messages from the BiDi WebSocket and dispatches them.
 func (c *BiDiClient) readLoop() {
 	defer func() {
@@ -253,7 +268,11 @@ func (c *BiDiClient) readLoop() {
 			// Event dispatch
 			c.hmu.RLock()
 			handlers := c.handlers[envelope.Method]
+			ordered := c.ordered[envelope.Method]
 			c.hmu.RUnlock()
+			for _, h := range ordered {
+				h(envelope.Method, envelope.Params)
+			}
 			for _, h := range handlers {
 				go h(envelope.Method, envelope.Params)
 			}
@@ -289,17 +308,22 @@ func DiscoverBiDiEndpoint(port int) (string, error) {
 func activateBiDi(client *BiDiClient) {
 	setBiDi(client)
 
-	ctx := context.Background()
-	client.Subscribe(ctx, []string{
+	events := []string{
 		"log.entryAdded",
 		"browsingContext.contextCreated",
 		"browsingContext.contextDestroyed",
-	})
+	}
+	if client.promptsOwned {
+		events = append(events, installBiDiDialogHandlers(client)...)
+	}
+	ctx := context.Background()
+	client.Subscribe(ctx, events)
 
 	go func() {
 		<-client.closed
 		logger.Printf("BiDi connection lost")
 		setBiDi(nil)
+		forgetBiDiDialogs()
 	}()
 }
 
@@ -321,10 +345,12 @@ func tryConnectBiDi(port int) (string, error) {
 	if strings.HasSuffix(wsURL, "/session") {
 		sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if err := ensureBiDiSession(sctx, client); err != nil {
+		owned, err := ensureBiDiSession(sctx, client)
+		if err != nil {
 			client.Close()
 			return "", err
 		}
+		client.promptsOwned = owned
 	}
 	activateBiDi(client)
 	return wsURL, nil
@@ -336,23 +362,39 @@ func tryConnectBiDi(port int) (string, error) {
 // number of active sessions". Instead: probe with getTree (reuse a live
 // session), create one only when absent, and if creation is blocked by a stale
 // session, end it and retry once.
-func ensureBiDiSession(ctx context.Context, client *BiDiClient) error {
+//
+// owned reports that this call created the session with
+// unhandledPromptBehavior "ignore" (turboweb-dak): only then do prompts stay
+// open for the human and the dialog channel. A reused session keeps whatever
+// prompt behavior it was created with, so the channel stays off.
+func ensureBiDiSession(ctx context.Context, client *BiDiClient) (owned bool, err error) {
 	if _, err := client.Send(ctx, "browsingContext.getTree", map[string]any{}); err == nil {
-		return nil // a usable session already exists — reuse it
+		logger.Printf("BiDi: reusing an existing session; its prompt handling is unknown, so the BiDi dialog channel is off")
+		return false, nil // a usable session already exists — reuse it
 	}
-	_, err := client.Send(ctx, "session.new", map[string]any{"capabilities": map[string]any{}})
+	err = newBiDiSession(ctx, client)
 	if err == nil {
-		return nil
+		return true, nil
 	}
 	if strings.Contains(err.Error(), "Maximum number of active sessions") {
 		// A stale session blocks creation; clear it and retry once.
 		_, _ = client.Send(ctx, "session.end", map[string]any{})
-		if _, e2 := client.Send(ctx, "session.new", map[string]any{"capabilities": map[string]any{}}); e2 != nil {
-			return fmt.Errorf("a stale BiDi session is blocking connection and could not be reset (%w) — restart the browser to clear it", e2)
+		if e2 := newBiDiSession(ctx, client); e2 != nil {
+			return false, fmt.Errorf("a stale BiDi session is blocking connection and could not be reset (%w) — restart the browser to clear it", e2)
 		}
-		return nil
+		return true, nil
 	}
-	return fmt.Errorf("session.new failed: %w", err)
+	return false, fmt.Errorf("session.new failed: %w", err)
+}
+
+// newBiDiSession creates a session that leaves prompts open. A browser that
+// rejects the map form of unhandledPromptBehavior gets the string form.
+func newBiDiSession(ctx context.Context, client *BiDiClient) error {
+	_, err := client.Send(ctx, "session.new", map[string]any{"capabilities": bidiSessionCapabilities(false)})
+	if err != nil && strings.Contains(err.Error(), "invalid argument") {
+		_, err = client.Send(ctx, "session.new", map[string]any{"capabilities": bidiSessionCapabilities(true)})
+	}
+	return err
 }
 
 // connectBiDiWithRetry discovers the endpoint and connects, retrying on failure.
