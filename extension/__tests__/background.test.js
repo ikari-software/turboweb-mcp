@@ -919,6 +919,33 @@ describe('dispatch', () => {
     expect(result.tabId).toBe(5);
   });
 
+  it('navigate_history — delta -1 goes back in the given tab', async () => {
+    chrome.tabs.goBack.mockClear();
+    const result = await api.dispatch('navigate_history', { tabId: 5, delta: -1 });
+    expect(chrome.tabs.goBack).toHaveBeenCalledWith(5);
+    expect(result).toEqual({ tabId: 5, navigated: true, delta: -1 });
+  });
+
+  it('navigate_history — delta 1 goes forward', async () => {
+    chrome.tabs.goForward.mockClear();
+    const result = await api.dispatch('navigate_history', { tabId: 5, delta: 1 });
+    expect(chrome.tabs.goForward).toHaveBeenCalledWith(5);
+    expect(result.delta).toBe(1);
+  });
+
+  it('navigate_history — refuses any other delta without touching the tab', async () => {
+    chrome.tabs.goBack.mockClear();
+    chrome.tabs.goForward.mockClear();
+    await expect(api.dispatch('navigate_history', { tabId: 5, delta: 2 })).rejects.toThrow(/-1 or 1/);
+    expect(chrome.tabs.goBack).not.toHaveBeenCalled();
+    expect(chrome.tabs.goForward).not.toHaveBeenCalled();
+  });
+
+  it('navigate_history — surfaces the browser error when there is no entry', async () => {
+    chrome.tabs.goBack.mockRejectedValueOnce(new Error('Cannot find a next page in history.'));
+    await expect(api.dispatch('navigate_history', { tabId: 5, delta: -1 })).rejects.toThrow(/next page/);
+  });
+
   it('tab_url — reports the tab URL for the expectUrl guard', async () => {
     chrome.tabs.get.mockResolvedValueOnce({ id: 9, url: 'https://www.pcbway.com/orderonline.aspx', title: 'Order', status: 'complete' });
     const result = await api.dispatch('tab_url', { tabId: 9 });

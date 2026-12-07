@@ -2680,6 +2680,18 @@ async function dispatchAction(action, params) {
       return { tabId: tid, url: params.url };
     }
 
+    case 'navigate_history': {
+      // Back/Forward (navigate with delta, no BiDi). tabs.goBack/goForward
+      // need no content script, so they also work on pages that refuse
+      // injection; they reject when there is no entry in that direction.
+      const delta = Number(params.delta);
+      if (delta !== -1 && delta !== 1) throw new Error('navigate_history: delta must be -1 or 1');
+      const tid = await resolveTab(params.tabId);
+      if (delta < 0) await chrome.tabs.goBack(tid);
+      else await chrome.tabs.goForward(tid);
+      return { tabId: tid, navigated: true, delta };
+    }
+
     case 'navigate_frame':
       // Frame-scoped navigation (extension/non-BiDi path): set the iframe
       // element's src so only that frame reloads, preserving the parent frameset.

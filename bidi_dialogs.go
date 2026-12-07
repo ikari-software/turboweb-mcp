@@ -378,7 +378,7 @@ func withBiDiPromptWatch(action string, params map[string]any, call func() (json
 	if !bidiDialogsActive() || dialogExemptActions[action] || params == nil || params["tabId"] == nil {
 		return call()
 	}
-	if action == "navigate" || action == "page_reload" {
+	if action == "navigate" || action == "navigate_history" || action == "page_reload" {
 		if tab := tabNum(params["tabId"]); tab != 0 {
 			bidiNavBegin(tab)
 			defer bidiNavEnd(tab)
