@@ -67,12 +67,20 @@ func registerBrowserTools(s *server.MCPServer) {
 	// --- navigate ---
 	addTool(s,
 		mcp.NewTool("navigate",
-			mcp.WithDescription("Navigate a tab to a URL. "+
-				"Pass `frame` to navigate ONLY that frame instead of the whole tab — this "+
+			mcp.WithDescription("Navigate a tab to a URL, or back/forward in its history. "+
+				"Pass `url` to load a page, or `delta` (-1 = back, 1 = forward) to step through "+
+				"the tab's session history like the browser's Back/Forward buttons — use it to "+
+				"return to a list after a form submit or paging, instead of history.back() via execute_js. "+
+				"Pass `frame` (with `url`) to navigate ONLY that frame instead of the whole tab — this "+
 				"preserves the parent frameset, so frameset-dependent JS (geocoders, save "+
 				"handlers) keeps working. Navigating to a frame's content URL at the top level "+
 				"strips the shell and breaks that JS."),
-			mcp.WithString("url", mcp.Required(), mcp.Description("URL to navigate to")),
+			mcp.WithString("url", mcp.Description("URL to navigate to. Required unless `delta` is given; never together with `delta`.")),
+			mcp.WithNumber("delta", mcp.Description(
+				"Optional history step instead of a url: -1 goes back, 1 goes forward (0 or absent = "+
+					"plain url navigation). Only ±1 is accepted; call again to step further. "+
+					"Moves the whole tab, so it cannot be combined with `url` or `frame`. "+
+					"Fails if there is no entry in that direction; over the extension path it verifies the tab's URL actually changed, so an SPA whose back does not move the URL reports an error rather than a silent no-op.")),
 			tabIDParam(),
 			mcp.WithString("frame", mcp.Description(
 				"Optional. Navigate only this frame, leaving the parent frameset intact. "+
@@ -589,8 +597,49 @@ func handleListTabs(_ context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResu
 	return mcp.NewToolResultText(string(raw)), nil
 }
 
+// navigateDelta reads navigate's optional `delta`: 0 when absent, otherwise
+// -1 (back) or 1 (forward). Larger steps are refused rather than clamped so a
+// caller never lands somewhere other than where it asked; the extension path
+// (tabs.goBack/goForward) can only move one entry anyway.
+func navigateDelta(args map[string]any) (int, error) {
+	v, ok := args["delta"]
+	if !ok || v == nil {
+		return 0, nil
+	}
+	var f float64
+	switch n := v.(type) {
+	case float64:
+		f = n
+	case int:
+		f = float64(n)
+	case int64:
+		f = float64(n)
+	case json.Number:
+		parsed, perr := n.Float64()
+		if perr != nil {
+			return 0, fmt.Errorf("navigate: delta must be a number (-1 = back, 1 = forward), got %v", n)
+		}
+		f = parsed
+	default:
+		return 0, fmt.Errorf("navigate: delta must be a number (-1 = back, 1 = forward), got %T", v)
+	}
+	switch f {
+	case 0, -1, 1:
+		return int(f), nil
+	}
+	return 0, fmt.Errorf("navigate: delta must be -1 (back) or 1 (forward), got %v; call navigate again to step further", f)
+}
+
 func handleNavigate(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	args := req.GetArguments()
+
+	delta, err := navigateDelta(args)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	if delta != 0 {
+		return navigateHistory(ctx, args, delta)
+	}
 
 	// Frame-scoped navigation: navigate only the named frame so the parent
 	// frameset (and its geocoder/save JS) survives. Prefer BiDi — it navigates
@@ -622,7 +671,38 @@ func handleNavigate(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallTool
 		return mcp.NewToolResultText(string(raw)), nil
 	}
 
+	if getString(args, "url", "") == "" {
+		return mcp.NewToolResultError("navigate: url is required (or pass delta: -1 = back, 1 = forward)"), nil
+	}
 	raw, err := send("navigate", rawArgs(args))
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	return mcp.NewToolResultText(string(raw)), nil
+}
+
+// navigateHistory steps the tab's session history by delta (±1). BiDi does it
+// in one browsingContext.traverseHistory; without BiDi (or for a tab BiDi does
+// not drive) the extension calls tabs.goBack/goForward, which needs no content
+// script and so also works on pages that block injection.
+func navigateHistory(ctx context.Context, args map[string]any, delta int) (*mcp.CallToolResult, error) {
+	if getString(args, "url", "") != "" {
+		return mcp.NewToolResultError("navigate: pass either url or delta, not both"), nil
+	}
+	if toString(args["frame"]) != "" {
+		return mcp.NewToolResultError("navigate: delta moves the whole tab's history; drop frame"), nil
+	}
+	if getBiDi() != nil {
+		if ctxID, err := resolveContext(args["tabId"]); err == nil {
+			if err := bidiTraverseHistory(ctx, ctxID, delta); err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			return textResult(map[string]any{"navigated": true, "delta": delta, "via": "bidi"})
+		}
+	}
+	params := rawArgs(args)
+	params["delta"] = delta
+	raw, err := send("navigate_history", params)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}

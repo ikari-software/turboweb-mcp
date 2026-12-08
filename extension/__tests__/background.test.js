@@ -919,6 +919,53 @@ describe('dispatch', () => {
     expect(result.tabId).toBe(5);
   });
 
+  it('navigate_history — delta -1 goes back in the given tab', async () => {
+    chrome.tabs.goBack.mockClear();
+    chrome.tabs.get.mockReset().mockResolvedValueOnce({ id: 5, url: 'https://example.com/list?page=2' })
+      .mockResolvedValue({ id: 5, url: 'https://example.com/list?page=1' });
+    const result = await api.dispatch('navigate_history', { tabId: 5, delta: -1 });
+    expect(chrome.tabs.goBack).toHaveBeenCalledWith(5);
+    expect(result).toEqual({ tabId: 5, navigated: true, delta: -1, url: 'https://example.com/list?page=1' });
+  });
+
+  it('navigate_history — delta 1 goes forward', async () => {
+    chrome.tabs.goForward.mockClear();
+    chrome.tabs.get.mockReset().mockResolvedValueOnce({ id: 5, url: 'https://example.com/list?page=1' })
+      .mockResolvedValue({ id: 5, url: 'https://example.com/list?page=2' });
+    const result = await api.dispatch('navigate_history', { tabId: 5, delta: 1 });
+    expect(chrome.tabs.goForward).toHaveBeenCalledWith(5);
+    expect(result.delta).toBe(1);
+    expect(result.url).toBe('https://example.com/list?page=2');
+  });
+
+  it('navigate_history — refuses any other delta without touching the tab', async () => {
+    chrome.tabs.goBack.mockClear();
+    chrome.tabs.goForward.mockClear();
+    await expect(api.dispatch('navigate_history', { tabId: 5, delta: 2 })).rejects.toThrow(/-1 or 1/);
+    expect(chrome.tabs.goBack).not.toHaveBeenCalled();
+    expect(chrome.tabs.goForward).not.toHaveBeenCalled();
+  });
+
+  it('navigate_history — refuses a numeric-looking string delta (strict trust boundary)', async () => {
+    await expect(api.dispatch('navigate_history', { tabId: 5, delta: '1' })).rejects.toThrow(/-1 or 1/);
+    expect(chrome.tabs.goForward).not.toHaveBeenCalled();
+  });
+
+  it('navigate_history — surfaces the browser error when there is no entry', async () => {
+    chrome.tabs.get.mockReset().mockResolvedValue({ id: 5, url: 'https://example.com/first' });
+    chrome.tabs.goBack.mockRejectedValueOnce(new Error('Cannot find a next page in history.'));
+    await expect(api.dispatch('navigate_history', { tabId: 5, delta: -1 })).rejects.toThrow(/next page/);
+  });
+
+  it('navigate_history — Firefox\u2019s silent no-op at the end of history is an error, not success', async () => {
+    // Firefox's goBack/goForward resolve without navigating at the start or
+    // end of history (bugzilla 1760523). The tab's URL stays put; the call
+    // must fail clearly instead of reporting navigated: true.
+    chrome.tabs.get.mockReset().mockResolvedValue({ id: 5, url: 'https://example.com/first' });
+    chrome.tabs.goBack.mockClear().mockResolvedValue();
+    await expect(api.dispatch('navigate_history', { tabId: 5, delta: -1 })).rejects.toThrow(/no history entry in that direction/);
+  });
+
   it('tab_url — reports the tab URL for the expectUrl guard', async () => {
     chrome.tabs.get.mockResolvedValueOnce({ id: 9, url: 'https://www.pcbway.com/orderonline.aspx', title: 'Order', status: 'complete' });
     const result = await api.dispatch('tab_url', { tabId: 9 });
@@ -1329,6 +1376,61 @@ describe('dispatch', () => {
     chrome.tabs.get.mockResolvedValue({ id: 4, url: 'about:preferences', status: 'complete' });
     const msg = await api.explainError(new Error('Missing host permission for the tab'), { tabId: 4 });
     expect(msg).toMatch(/about:preferences, a browser-internal page/);
+  });
+
+  it('explainError — the Chrome Web Store is browser-internal only on Chrome', async () => {
+    const store = 'https://chrome.google.com/webstore/devconsole/abc';
+    const err = () => new Error('An unexpected error occurred');
+    chrome.tabs.get.mockResolvedValue({ id: 4, url: store, status: 'complete' });
+    delete chrome.runtime.getBrowserInfo;
+    expect(await api.explainError(err(), { tabId: 4 })).toMatch(/a browser-internal page/);
+    chrome.tabs.get.mockResolvedValue({ id: 4, url: 'https://chromewebstore.google.com/detail/x', status: 'complete' });
+    expect(await api.explainError(err(), { tabId: 4 })).toMatch(/a browser-internal page/);
+
+    // Firefox and Zen (both answer runtime.getBrowserInfo) let extensions drive it.
+    chrome.runtime.getBrowserInfo = vi.fn().mockResolvedValue({ name: 'Firefox' });
+    try {
+      chrome.tabs.get.mockResolvedValue({ id: 4, url: store, status: 'complete' });
+      const msg = await api.explainError(err(), { tabId: 4 });
+      expect(msg).not.toMatch(/browser-internal/);
+      expect(msg).toMatch(/did not answer/);
+      chrome.tabs.get.mockResolvedValue({ id: 4, url: 'about:preferences', status: 'complete' });
+      expect(await api.explainError(err(), { tabId: 4 })).toMatch(/a browser-internal page/);
+    } finally {
+      delete chrome.runtime.getBrowserInfo;
+    }
+  });
+
+  it('explainError — the UA fallback treats a Firefox-UA browser as scriptable', async () => {
+    // Branch coverage for isGeckoBrowser's fallback (Gecko-family browsers
+    // without runtime.getBrowserInfo): a Firefox UA must keep the Web Store
+    // scriptable, a Chromium UA must not.
+    const store = 'https://chromewebstore.google.com/detail/x';
+    chrome.tabs.get.mockResolvedValue({ id: 4, url: store, status: 'complete' });
+    delete chrome.runtime.getBrowserInfo;
+    const hadOwnUA = Object.getOwnPropertyDescriptor(navigator, 'userAgent');
+    const withUA = (ua) => Object.defineProperty(navigator, 'userAgent', { value: ua, configurable: true });
+    try {
+      withUA('Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0');
+      expect(await api.explainError(new Error('An unexpected error occurred'), { tabId: 4 })).not.toMatch(/browser-internal/);
+      withUA('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36');
+      expect(await api.explainError(new Error('An unexpected error occurred'), { tabId: 4 })).toMatch(/browser-internal/);
+    } finally {
+      delete navigator.userAgent;
+      if (hadOwnUA) Object.defineProperty(navigator, 'userAgent', hadOwnUA);
+    }
+  });
+
+  it('explainError — leaves the missing-debugger error to the server, without tab hints', async () => {
+    const raw = 'chrome.debugger is not available in this browser. On Firefox / Zen, trusted-input tools ' +
+      '(cdp_click, cdp_type, cdp_key, cdp_scroll, get_cookies, set_input_files) require a BiDi connection.';
+    for (const url of ['https://chrome.google.com/webstore/devconsole/abc', 'about:preferences', 'https://a.com']) {
+      chrome.tabs.get.mockResolvedValue({ id: 4, url, status: 'complete' });
+      // No "What to do:" here, so errhints.go can add its BiDi / click-type_text advice.
+      expect(await api.explainError(new Error(raw), { tabId: 4 }, 'cdp_click')).toBe(raw);
+    }
+    chrome.tabs.get.mockResolvedValue({ id: 4, discarded: true, url: 'https://a.com', status: 'complete' });
+    expect(await api.explainError(new Error(raw), { tabId: 4 }, 'cdp_click')).toBe(raw);
   });
 
   it('explainError — tells the agent to stay in this browser when the page is silent', async () => {

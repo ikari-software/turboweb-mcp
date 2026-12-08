@@ -60,10 +60,13 @@ func TestRelay_StampsEachCommandWithTheClientItCameFrom(t *testing.T) {
 	stampOf := func(a *relayAgent) map[string]any {
 		// A client must not be able to name itself as someone already approved.
 		a.call("click", map[string]any{"_client": map[string]any{"id": "forged", "remote": "nowhere"}})
-		stamp, _ := browser.params("click")["_client"].(map[string]any)
-		if stamp == nil {
-			t.Fatalf("command reached the browser without a _client stamp: %v", browser.params("click"))
-		}
+		// The reply can outrun the browser handler recording the params under
+		// CI parallelism; poll for the stamp instead of reading it once.
+		var stamp map[string]any
+		waitFor(t, func() bool {
+			stamp, _ = browser.params("click")["_client"].(map[string]any)
+			return stamp != nil
+		})
 		return stamp
 	}
 

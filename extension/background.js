@@ -794,8 +794,31 @@ async function resolveTab(tabId) {
 }
 
 // Pages no extension may script: the browser's own UI, other extensions, the
-// add-on stores and view-source.
-const UNSCRIPTABLE_URL = /^(about:(?!blank|srcdoc)|chrome:|chrome-extension:|moz-extension:|edge:|brave:|zen:|resource:|view-source:|devtools:)|^https:\/\/(addons\.mozilla\.org|chromewebstore\.google\.com|chrome\.google\.com\/webstore)/i;
+// add-on stores and view-source. Each store is closed only in its own
+// browser: Firefox and Zen let extensions drive the Chrome Web Store, so its
+// URLs are unscriptable only on Chromium (UNSCRIPTABLE_CHROME_URL).
+const UNSCRIPTABLE_URL = /^(about:(?!blank|srcdoc)|chrome:|chrome-extension:|moz-extension:|edge:|brave:|zen:|resource:|view-source:|devtools:)|^https:\/\/addons\.mozilla\.org/i;
+const UNSCRIPTABLE_CHROME_URL = /^https:\/\/(chromewebstore\.google\.com|chrome\.google\.com\/webstore)/i;
+
+// isGeckoBrowser tells Firefox and its forks (Zen) from Chromium. Only the
+// Firefox family offers runtime.getBrowserInfo; Zen's UA is stock Firefox.
+function isGeckoBrowser() {
+  const rt = (typeof browser !== 'undefined' && browser.runtime) || chrome.runtime;
+  if (typeof rt?.getBrowserInfo === 'function') return true;
+  return typeof navigator !== 'undefined' && /\bFirefox\//.test(navigator.userAgent || '');
+}
+
+function isUnscriptableUrl(url) {
+  return UNSCRIPTABLE_URL.test(url) || (!isGeckoBrowser() && UNSCRIPTABLE_CHROME_URL.test(url));
+}
+
+// Errors whose cause is the browser or the connection, not the tab: no tab
+// state explains them, and a tab hint here would only mislead and block the
+// advice that does. Only the chrome.debugger error is raised in extension
+// code (the trusted-input fallback); the BiDi dial failures live Go-side and
+// errhints.go owns their wording there — keep this list in sync if that
+// changes.
+const NOT_ABOUT_THE_PAGE = /chrome\.debugger is not available/i;
 
 // The errors a browser raises when a command cannot reach the page. They say
 // nothing about why ("An unexpected error occurred" is all Firefox gives for
@@ -813,7 +836,7 @@ const REFUSES_SCRIPTS = /missing host permission|cannot access|cannot be scripte
 // follows from the message alone is added by the server (errhints.go).
 async function explainError(e, params, action) {
   const message = String(e?.message || e);
-  if (/What to do:/.test(message)) return message;
+  if (/What to do:/.test(message) || NOT_ABOUT_THE_PAGE.test(message)) return message;
   const tabId = params?.tabId;
   if (!tabId) return message;
   const hint = (text) => `${message}. What to do: ${text}`;
@@ -832,7 +855,7 @@ async function explainError(e, params, action) {
     return hint('this tab is unloaded (the browser discarded it, or has not loaded it since startup), so there is no page to act on. ' +
       'Call wake_tab with this tabId, then retry the same call. wake_tab does not bring the tab forward unless you pass bringToFront:true.');
   }
-  if (UNSCRIPTABLE_URL.test(tab.url || '')) {
+  if (isUnscriptableUrl(tab.url || '')) {
     return hint(`this tab shows ${tab.url}, a browser-internal page that no extension can read or drive. ` +
       'Use navigate to send the tab to a normal web page, or open_tab with the URL you need.');
   }
@@ -2691,6 +2714,30 @@ async function dispatchAction(action, params) {
       const tid = await resolveTab(params.tabId);
       await chrome.tabs.update(tid, { url: params.url });
       return { tabId: tid, url: params.url };
+    }
+
+    case 'navigate_history': {
+      // Back/Forward (navigate with delta, no BiDi). tabs.goBack/goForward
+      // need no content script, so they also work on pages that refuse
+      // injection. Delta is strict here too: the server validates, but this
+      // is the trust boundary, and Number() would accept "1" or true.
+      if (params.delta !== -1 && params.delta !== 1) throw new Error('navigate_history: delta must be -1 or 1');
+      const tid = await resolveTab(params.tabId);
+      const before = (await chrome.tabs.get(tid)).url;
+      if (params.delta < 0) await chrome.tabs.goBack(tid);
+      else await chrome.tabs.goForward(tid);
+      // Firefox's goBack/goForward resolve without navigating at the start
+      // or end of history (bugzilla 1760523): verify the URL actually moved
+      // rather than report a no-op as success.
+      let url = before;
+      for (let i = 0; i < 10 && url === before; i++) {
+        await new Promise(r => setTimeout(r, 50));
+        url = (await chrome.tabs.get(tid)).url;
+      }
+      if (url === before) {
+        throw new Error(`navigate_history: no history entry in that direction (delta ${params.delta} left the URL at ${JSON.stringify(before)})`);
+      }
+      return { tabId: tid, navigated: true, delta: params.delta, url };
     }
 
     case 'navigate_frame':

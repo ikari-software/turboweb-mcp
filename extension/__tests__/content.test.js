@@ -1467,7 +1467,11 @@ describe('drag_drop_file', () => {
     api.dragDropFile({
       selector: '.dz', files: [{ name: 'a.txt', mimeType: 'text/plain', size: 2, b64: btoa('hi') }],
     }).catch(() => {});
-    await new Promise(r => setTimeout(r, 0));
+    // Poll like the inputOnly test below: one setTimeout tick has raced the
+    // async mark under CI load.
+    for (let i = 0; i < 100 && !zone.getAttribute('data-turbo-drop-target'); i++) {
+      await new Promise(r => setTimeout(r, 10));
+    }
     expect(globalThis.fetch).not.toHaveBeenCalled();
     // The resolved element is tagged for the MAIN-world script while the drop runs.
     expect(zone.getAttribute('data-turbo-drop-target')).toBeTruthy();
@@ -1480,7 +1484,11 @@ describe('drag_drop_file', () => {
     api.dragDropFile({
       selector: '.up', inputOnly: true, files: [{ name: 'a.zip', mimeType: 'application/zip', size: 1, b64: btoa('z') }],
     }).catch(() => {});
-    await new Promise(r => setTimeout(r, 0));
+    // The walk and the mark happen inside the async call; under CI load one
+    // setTimeout tick has raced it, so poll briefly instead.
+    for (let i = 0; i < 100 && !input.getAttribute('data-turbo-drop-target'); i++) {
+      await new Promise(r => setTimeout(r, 10));
+    }
     expect(input.getAttribute('data-turbo-drop-target')).toBeTruthy();
     expect(document.querySelector('.up').hasAttribute('data-turbo-drop-target')).toBe(false);
   });

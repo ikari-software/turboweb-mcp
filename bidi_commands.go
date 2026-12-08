@@ -89,6 +89,28 @@ func bidiReload(ctx context.Context, contextID string, ignoreCache bool) error {
 	return err
 }
 
+// bidiTraverseHistory moves a context through its session history by delta
+// (-1 back, 1 forward) — the Back/Forward buttons. Like a reload, the page's
+// own beforeunload is the agent's to accept (bidi_dialogs.go).
+func bidiTraverseHistory(ctx context.Context, contextID string, delta int) error {
+	c, err := requireBiDi()
+	if err != nil {
+		return err
+	}
+	contextMapMu.RLock()
+	tab, mapped := contextToTab[contextID]
+	contextMapMu.RUnlock()
+	if mapped {
+		bidiNavBegin(tab)
+		defer bidiNavEnd(tab)
+	}
+	_, err = c.Send(ctx, "browsingContext.traverseHistory", map[string]any{
+		"context": contextID,
+		"delta":   delta,
+	})
+	return err
+}
+
 // bidiScreenshot captures a screenshot via BiDi and returns raw JPEG bytes (base64-decoded).
 func bidiScreenshot(ctx context.Context, contextID string, quality int) ([]byte, error) {
 	c, err := requireBiDi()
