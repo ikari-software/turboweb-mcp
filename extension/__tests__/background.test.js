@@ -921,16 +921,21 @@ describe('dispatch', () => {
 
   it('navigate_history — delta -1 goes back in the given tab', async () => {
     chrome.tabs.goBack.mockClear();
+    chrome.tabs.get.mockReset().mockResolvedValueOnce({ id: 5, url: 'https://example.com/list?page=2' })
+      .mockResolvedValue({ id: 5, url: 'https://example.com/list?page=1' });
     const result = await api.dispatch('navigate_history', { tabId: 5, delta: -1 });
     expect(chrome.tabs.goBack).toHaveBeenCalledWith(5);
-    expect(result).toEqual({ tabId: 5, navigated: true, delta: -1 });
+    expect(result).toEqual({ tabId: 5, navigated: true, delta: -1, url: 'https://example.com/list?page=1' });
   });
 
   it('navigate_history — delta 1 goes forward', async () => {
     chrome.tabs.goForward.mockClear();
+    chrome.tabs.get.mockReset().mockResolvedValueOnce({ id: 5, url: 'https://example.com/list?page=1' })
+      .mockResolvedValue({ id: 5, url: 'https://example.com/list?page=2' });
     const result = await api.dispatch('navigate_history', { tabId: 5, delta: 1 });
     expect(chrome.tabs.goForward).toHaveBeenCalledWith(5);
     expect(result.delta).toBe(1);
+    expect(result.url).toBe('https://example.com/list?page=2');
   });
 
   it('navigate_history — refuses any other delta without touching the tab', async () => {
@@ -941,9 +946,24 @@ describe('dispatch', () => {
     expect(chrome.tabs.goForward).not.toHaveBeenCalled();
   });
 
+  it('navigate_history — refuses a numeric-looking string delta (strict trust boundary)', async () => {
+    await expect(api.dispatch('navigate_history', { tabId: 5, delta: '1' })).rejects.toThrow(/-1 or 1/);
+    expect(chrome.tabs.goForward).not.toHaveBeenCalled();
+  });
+
   it('navigate_history — surfaces the browser error when there is no entry', async () => {
+    chrome.tabs.get.mockReset().mockResolvedValue({ id: 5, url: 'https://example.com/first' });
     chrome.tabs.goBack.mockRejectedValueOnce(new Error('Cannot find a next page in history.'));
     await expect(api.dispatch('navigate_history', { tabId: 5, delta: -1 })).rejects.toThrow(/next page/);
+  });
+
+  it('navigate_history — Firefox\u2019s silent no-op at the end of history is an error, not success', async () => {
+    // Firefox's goBack/goForward resolve without navigating at the start or
+    // end of history (bugzilla 1760523). The tab's URL stays put; the call
+    // must fail clearly instead of reporting navigated: true.
+    chrome.tabs.get.mockReset().mockResolvedValue({ id: 5, url: 'https://example.com/first' });
+    chrome.tabs.goBack.mockClear().mockResolvedValue();
+    await expect(api.dispatch('navigate_history', { tabId: 5, delta: -1 })).rejects.toThrow(/no history entry in that direction/);
   });
 
   it('tab_url — reports the tab URL for the expectUrl guard', async () => {
@@ -1378,6 +1398,26 @@ describe('dispatch', () => {
       expect(await api.explainError(err(), { tabId: 4 })).toMatch(/a browser-internal page/);
     } finally {
       delete chrome.runtime.getBrowserInfo;
+    }
+  });
+
+  it('explainError — the UA fallback treats a Firefox-UA browser as scriptable', async () => {
+    // Branch coverage for isGeckoBrowser's fallback (Gecko-family browsers
+    // without runtime.getBrowserInfo): a Firefox UA must keep the Web Store
+    // scriptable, a Chromium UA must not.
+    const store = 'https://chromewebstore.google.com/detail/x';
+    chrome.tabs.get.mockResolvedValue({ id: 4, url: store, status: 'complete' });
+    delete chrome.runtime.getBrowserInfo;
+    const hadOwnUA = Object.getOwnPropertyDescriptor(navigator, 'userAgent');
+    const withUA = (ua) => Object.defineProperty(navigator, 'userAgent', { value: ua, configurable: true });
+    try {
+      withUA('Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0');
+      expect(await api.explainError(new Error('An unexpected error occurred'), { tabId: 4 })).not.toMatch(/browser-internal/);
+      withUA('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36');
+      expect(await api.explainError(new Error('An unexpected error occurred'), { tabId: 4 })).toMatch(/browser-internal/);
+    } finally {
+      delete navigator.userAgent;
+      if (hadOwnUA) Object.defineProperty(navigator, 'userAgent', hadOwnUA);
     }
   });
 

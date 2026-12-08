@@ -80,7 +80,7 @@ func registerBrowserTools(s *server.MCPServer) {
 				"Optional history step instead of a url: -1 goes back, 1 goes forward (0 or absent = "+
 					"plain url navigation). Only ±1 is accepted; call again to step further. "+
 					"Moves the whole tab, so it cannot be combined with `url` or `frame`. "+
-					"Fails if there is no entry in that direction.")),
+					"Fails if there is no entry in that direction; over the extension path it verifies the tab's URL actually changed, so an SPA whose back does not move the URL reports an error rather than a silent no-op.")),
 			tabIDParam(),
 			mcp.WithString("frame", mcp.Description(
 				"Optional. Navigate only this frame, leaving the parent frameset intact. "+
@@ -612,6 +612,14 @@ func navigateDelta(args map[string]any) (int, error) {
 		f = n
 	case int:
 		f = float64(n)
+	case int64:
+		f = float64(n)
+	case json.Number:
+		parsed, perr := n.Float64()
+		if perr != nil {
+			return 0, fmt.Errorf("navigate: delta must be a number (-1 = back, 1 = forward), got %v", n)
+		}
+		f = parsed
 	default:
 		return 0, fmt.Errorf("navigate: delta must be a number (-1 = back, 1 = forward), got %T", v)
 	}

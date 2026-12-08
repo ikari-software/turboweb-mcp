@@ -813,9 +813,12 @@ function isUnscriptableUrl(url) {
 }
 
 // Errors whose cause is the browser or the connection, not the tab: no tab
-// state explains them, and the server (errhints.go) adds the advice that
-// does, so a tab hint here would only mislead and block it.
-const NOT_ABOUT_THE_PAGE = /chrome\.debugger is not available|bidi not connected|bidi connection closed|bidi dial failed/i;
+// state explains them, and a tab hint here would only mislead and block the
+// advice that does. Only the chrome.debugger error is raised in extension
+// code (the trusted-input fallback); the BiDi dial failures live Go-side and
+// errhints.go owns their wording there — keep this list in sync if that
+// changes.
+const NOT_ABOUT_THE_PAGE = /chrome\.debugger is not available/i;
 
 // The errors a browser raises when a command cannot reach the page. They say
 // nothing about why ("An unexpected error occurred" is all Firefox gives for
@@ -2716,13 +2719,25 @@ async function dispatchAction(action, params) {
     case 'navigate_history': {
       // Back/Forward (navigate with delta, no BiDi). tabs.goBack/goForward
       // need no content script, so they also work on pages that refuse
-      // injection; they reject when there is no entry in that direction.
-      const delta = Number(params.delta);
-      if (delta !== -1 && delta !== 1) throw new Error('navigate_history: delta must be -1 or 1');
+      // injection. Delta is strict here too: the server validates, but this
+      // is the trust boundary, and Number() would accept "1" or true.
+      if (params.delta !== -1 && params.delta !== 1) throw new Error('navigate_history: delta must be -1 or 1');
       const tid = await resolveTab(params.tabId);
-      if (delta < 0) await chrome.tabs.goBack(tid);
+      const before = (await chrome.tabs.get(tid)).url;
+      if (params.delta < 0) await chrome.tabs.goBack(tid);
       else await chrome.tabs.goForward(tid);
-      return { tabId: tid, navigated: true, delta };
+      // Firefox's goBack/goForward resolve without navigating at the start
+      // or end of history (bugzilla 1760523): verify the URL actually moved
+      // rather than report a no-op as success.
+      let url = before;
+      for (let i = 0; i < 10 && url === before; i++) {
+        await new Promise(r => setTimeout(r, 50));
+        url = (await chrome.tabs.get(tid)).url;
+      }
+      if (url === before) {
+        throw new Error(`navigate_history: no history entry in that direction (delta ${params.delta} left the URL at ${JSON.stringify(before)})`);
+      }
+      return { tabId: tid, navigated: true, delta: params.delta, url };
     }
 
     case 'navigate_frame':

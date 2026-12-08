@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"math"
 	"strings"
 	"testing"
 
@@ -164,7 +166,16 @@ func TestNavigateDelta_Validation(t *testing.T) {
 		{map[string]any{"delta": float64(2)}, 0, "-1 (back) or 1 (forward)"},
 		{map[string]any{"delta": float64(-3)}, 0, "-1 (back) or 1 (forward)"},
 		{map[string]any{"delta": float64(0.5)}, 0, "-1 (back) or 1 (forward)"},
+		{map[string]any{"delta": math.NaN()}, 0, "-1 (back) or 1 (forward)"},
+		{map[string]any{"delta": math.Inf(1)}, 0, "-1 (back) or 1 (forward)"},
 		{map[string]any{"delta": "back"}, 0, "must be a number"},
+		// A numeric-looking string is still a string: refuse rather than
+		// coerce, so Go and the extension refuse the same inputs.
+		{map[string]any{"delta": "1"}, 0, "must be a number"},
+		{map[string]any{"delta": int(-1)}, -1, ""},
+		{map[string]any{"delta": int(0)}, 0, ""},
+		{map[string]any{"delta": json.Number("1")}, 1, ""},
+		{map[string]any{"delta": json.Number("2")}, 0, "-1 (back) or 1 (forward)"},
 	}
 	for _, c := range cases {
 		got, err := navigateDelta(c.args)
@@ -271,5 +282,52 @@ func TestHandleNavigate_DeltaOverBiDiSurfacesNoEntry(t *testing.T) {
 	}
 	if !res.IsError || !strings.Contains(extractText(t, res), "no such history entry") {
 		t.Errorf("want the BiDi error surfaced, got %q", extractText(t, res))
+	}
+}
+
+// With BiDi connected but the tab's context unknown, the delta falls back to
+// the extension instead of failing: the tab may simply not be BiDi-driven.
+func TestHandleNavigate_DeltaBiDiFallbackRoutesToExtension(t *testing.T) {
+	withBiDiDialogs(t)
+	extensionCalled := false
+	withMockBrowser(t, func(msg map[string]any) map[string]any {
+		extensionCalled = true
+		return echoHandler(msg)
+	}, func() {
+		res, err := handleNavigate(context.Background(), reqWith(map[string]any{"tabId": float64(77), "delta": float64(1)}))
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		txt := extractText(t, res)
+		if res.IsError || !strings.Contains(txt, `"action":"navigate_history"`) {
+			t.Fatalf("unknown tab under BiDi should fall back to navigate_history, got: %q", txt)
+		}
+	})
+	if !extensionCalled {
+		t.Error("the fallback must reach the extension")
+	}
+}
+
+// A tab frozen by an open BiDi prompt is refused even though resolveContext
+// fails first: the send path re-checks for prompts, and the refusal must
+// survive the fallback rather than navigate a frozen tab.
+func TestHandleNavigate_DeltaOnPromptFrozenTabIsRefused(t *testing.T) {
+	f := withBiDiDialogs(t)
+	openPrompt(t, f, "confirm", "Delete this row?", "")
+	extensionCalled := false
+	withMockBrowser(t, func(msg map[string]any) map[string]any {
+		extensionCalled = true
+		return echoHandler(msg)
+	}, func() {
+		res, err := handleNavigate(context.Background(), reqWith(map[string]any{"tabId": float64(42), "delta": float64(-1)}))
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if !res.IsError || !strings.Contains(extractText(t, res), "Delete this row?") {
+			t.Fatalf("a prompt-frozen tab must be refused naming the dialog, got %q", extractText(t, res))
+		}
+	})
+	if extensionCalled {
+		t.Error("a prompt-frozen tab must be refused before the extension is called")
 	}
 }
